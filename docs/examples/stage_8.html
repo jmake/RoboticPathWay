@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage 8 - Imitation Learning</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#view{flex:1;min-height:0;position:relative}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.panel{padding:8px 10px 14px}
+#status,#info{margin:0 0 6px;overflow-wrap:anywhere}
+#info{font-size:12px;color:#aab2bd}
+.row{display:flex;gap:6px}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button:disabled{opacity:.4}
+#move{background:#2f7de1}
+#cams{display:flex;gap:4px;overflow-x:auto;margin-bottom:6px}
+#cams figure{margin:0;flex:0 0 46%;max-width:240px}
+#cams:empty{display:none}
+#cams canvas{width:100%;display:block;background:#000}
+#cams figcaption{font-size:11px;color:#aab2bd}
+</style></head><body>
+<div id="view"></div>
+<div class="panel">
+<div id="cams"></div>
+<p id="status">Loading…</p><p id="info"></p>
+<canvas id="chart" width="300" height="90" style="width:100%;height:60px" aria-label="Training error chart"></canvas>
+<div class="row"><button id="demo" disabled>Run teacher</button><button id="train" disabled>Train</button><button id="learned" disabled>Run learned</button></div>
+<div class="row" style="margin-top:6px"><button id="disturb" disabled>Disturb</button><button id="cmp" disabled>Compare 10</button><button id="reset" disabled>Reset</button></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script type="module">
+const STAGE=8;
+const $=id=>document.getElementById(id);
+const say=t=>{$('status').textContent=t;};
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+
+say('Loading OpenCV.js (about 10 MB)…');
+let cv=window.cv;
+if(!cv)throw new Error('OpenCV.js did not load');
+if(!cv.Mat)cv=await new Promise(res=>cv.then(m=>{delete m.then;res(m);}));
+
+
+// ---------- robot and scene ----------
+const H=.3, L1=.4, L2=.4, TOOL=.18;       // shoulder height, link lengths, wrist to grasp point (m)
+const COLORS={red:'.84 .16 .16 1',yellow:'.95 .76 0 1',green:'.16 .62 .23 1',blue:'.11 .37 .84 1'};
+let objects=[], posts=[];
+function randomObjects(){
+  const out=[];
+  for(const color of['red','yellow','green']){
+    let x,y,k=0;do{x=.3+Math.random()*.22;y=-.25+Math.random()*.5;}while(++k<300&&out.some(o=>Math.hypot(o.x-x,o.y-y)<.14));
+    out.push({color,kind:'cube',size:[.022,.022,.022],x,y,yaw:Math.random()*1.4-.7});
+  }
+  return out;
+}
+function defaultObjects(){
+  return [['red',.45,.16,.4],['yellow',.38,-.04,-.3],['green',.46,-.22,.1]]
+    .map(([color,x,y,yaw])=>({color,kind:'cube',size:[.022,.022,.022],x,y,yaw}));
+}
+const halfHeight=o=>o.kind==='sphere'?o.size[0]:o.kind==='cylinder'?o.size[1]:o.size[2];
+function buildXML(){
+  const bodies=objects.map((o,i)=>{
+    const type=o.kind==='cube'?'box':o.kind, roll=o.kind==='sphere'?'condim="6" friction="1.5 .05 .01"':'condim="4" friction="1.5 .05 .001"';
+    return `<body name="obj${i}" pos="${o.x} ${o.y} ${halfHeight(o)+.001}" euler="0 0 ${o.yaw}"><freejoint/>
+<geom type="${type}" size="${o.size.join(' ')}" mass=".05" rgba="${COLORS[o.color]}" ${roll}/></body>`;}).join('');
+  const finger=(name,s)=>`<body name="${name}" pos="0 ${s*.006} .155" gravcomp="1"><joint name="${name}" type="slide" axis="0 ${s} 0" range="0 .04" damping="2" armature=".1"/>
+<geom type="box" size=".012 .006 .04" rgba=".2 .2 .22 1" mass=".03" condim="4" friction="1.8 .05 .001" solref=".004 1" solimp=".95 .99 .001" priority="1"/></body>`;
+  return `<mujoco><compiler angle="radian"/>
+<option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+<worldbody>
+<geom type="plane" size="1.2 1.2 .1" rgba=".62 .63 .65 1"/>
+<geom type="cylinder" pos="0 0 .14" size=".07 .14" rgba=".45 .47 .5 1" contype="0" conaffinity="0"/>
+<body pos="0 0 ${H}" gravcomp="1"><joint name="base" axis="0 0 1" damping="3" armature=".05"/>
+ <geom type="sphere" size=".06" rgba=".3 .32 .36 1" mass="1"/>
+ <body gravcomp="1"><joint name="shoulder" axis="0 1 0" damping="3" armature=".05"/>
+  <geom type="capsule" fromto="0 0 0 0 0 ${L1}" size=".035" rgba=".85 .86 .88 1" mass="1"/>
+  <body pos="0 0 ${L1}" gravcomp="1"><joint name="elbow" axis="0 1 0" damping="2" armature=".04"/>
+   <geom type="capsule" fromto="0 0 0 0 0 ${L2}" size=".03" rgba=".75 .77 .8 1" mass=".8"/>
+   <body pos="0 0 ${L2}" gravcomp="1"><joint name="wrist" axis="0 1 0" damping="1" armature=".02"/>
+    <geom type="sphere" size=".035" rgba=".3 .32 .36 1" mass=".2"/>
+    <body gravcomp="1"><joint name="roll" axis="0 0 1" damping=".5" armature=".01"/>
+     <geom type="box" pos="0 0 .095" size=".022 .05 .02" rgba=".3 .32 .36 1" mass=".2"/>
+     ${finger('left',1)}${finger('right',-1)}
+</body></body></body></body></body>
+${bodies}
+</worldbody>
+<actuator>
+<position joint="base" kp="900" kv="60" forcerange="-120 120"/>
+<position joint="shoulder" kp="1500" kv="90" forcerange="-200 200"/>
+<position joint="elbow" kp="900" kv="50" forcerange="-100 100"/>
+<position joint="wrist" kp="300" kv="15" forcerange="-40 40"/>
+<position joint="roll" kp="60" kv="3" forcerange="-10 10"/>
+<position joint="left" kp="300" kv="15" forcerange="-3 3"/>
+<position joint="right" kp="300" kv="15" forcerange="-3 3"/>
+</actuator></mujoco>`;
+}
+
+// ---------- inverse kinematics (analytic, gripper pointing down) ----------
+// pose: theta = base angle, r = distance from base, z = grasp point height, roll, grip
+function ik({theta,r,z,roll,grip}){
+  const dz=z+TOOL-H, c=(r*r+dz*dz-L1*L1-L2*L2)/(2*L1*L2);
+  if(Math.abs(c)>1)return null;
+  const q2=Math.acos(c), q1=Math.atan2(r,dz)-Math.atan2(L2*Math.sin(q2),L1+L2*Math.cos(q2));
+  return [theta,q1,q2,PI-q1-q2,roll,grip,grip];
+}
+
+// ---------- three.js ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20252c);
+scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
+const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
+sun.shadow.bias=-.0005;scene.add(sun);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
+const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
+let yaw=-.55,pitch=.65,dist=1.7;
+const look=new THREE.Vector3(.25,0,.12);
+function placeCamera(){
+  const d=dist*Math.max(1,.95/camera.aspect);
+  camera.position.set(look.x+d*Math.cos(pitch)*Math.cos(yaw),look.y+d*Math.cos(pitch)*Math.sin(yaw),look.z+d*Math.sin(pitch));
+  camera.lookAt(look);
+}
+function marker(color,inner,outer){
+  const m=new THREE.Mesh(new THREE.RingGeometry(inner,outer,32),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,depthTest:false}));
+  m.layers.set(1);m.visible=false;m.renderOrder=5;scene.add(m);return m;   // layer 1: hidden from robot cameras
+}
+const selRing=marker(0xffffff,.042,.052), goalRing=marker(0xff3df2,.028,.045);
+
+let model,data,meshes=[];
+function geomMesh(type,size,rgba){
+  let g;
+  if(type===0)g=new THREE.PlaneGeometry(size[0]*2,size[1]*2);
+  else if(type===2)g=new THREE.SphereGeometry(size[0],32,20);
+  else if(type===3){g=new THREE.CapsuleGeometry(size[0],size[1]*2,8,20);g.rotateX(PI/2);}
+  else if(type===5){g=new THREE.CylinderGeometry(size[0],size[0],size[1]*2,32);g.rotateX(PI/2);}
+  else g=new THREE.BoxGeometry(size[0]*2,size[1]*2,size[2]*2);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:new THREE.Color().setRGB(rgba[0],rgba[1],rgba[2],THREE.SRGBColorSpace),roughness:.75}));
+  m.castShadow=type!==0;m.receiveShadow=true;return m;
+}
+function load(){
+  if(data){data.delete();model.delete();}
+  meshes.forEach(m=>{scene.remove(m);m.geometry.dispose();m.material.dispose();});
+  mj.FS.writeFile('/scene.xml',buildXML());
+  model=mj.MjModel.loadFromXML('/scene.xml');data=new mj.MjData(model);
+  meshes=[];
+  for(let i=0;i<model.ngeom;i++){
+    const m=geomMesh(model.geom_type[i],Array.from(model.geom_size.slice(3*i,3*i+3)),Array.from(model.geom_rgba.slice(4*i,4*i+4)));
+    scene.add(m);meshes.push(m);
+  }
+  objects.forEach((o,i)=>{o.geom=model.ngeom-objects.length+i;meshes[o.geom].userData.obj=i;});
+}
+const truePos=i=>Array.from(data.geom_xpos.slice(3*objects[i].geom,3*objects[i].geom+3));
+function trueGrasp(i){                       // exact simulator state (stages 1 and 2, and scoring)
+  const o=objects[i], p=truePos(i), R=data.geom_xmat.slice(9*o.geom,9*o.geom+9), heading=Math.atan2(R[3],R[0]);
+  const narrowY=o.kind==='box'&&o.size[0]>o.size[1];
+  return {x:p[0],y:p[1],height:2*halfHeight(o),axis:heading+(narrowY?PI/2:0),square:o.kind!=='box'};
+}
+function sync(){
+  const M=new THREE.Matrix4();
+  meshes.forEach((m,i)=>{
+    const p=data.geom_xpos, R=data.geom_xmat.slice(9*i,9*i+9);
+    m.position.set(p[3*i],p[3*i+1],p[3*i+2]);
+    M.set(R[0],R[1],R[2],0, R[3],R[4],R[5],0, R[6],R[7],R[8],0, 0,0,0,1);
+    m.quaternion.setFromRotationMatrix(M);
+  });
+  scene.updateMatrixWorld();
+}
+
+
+// ---------- robot cameras (modelled on a RealSense D435 colour stream, depth aligned to colour) ----------
+const CW=424, CH=240, VFOV=42.5;
+const FY=CH/2/Math.tan(VFOV*PI/360), FX=FY;
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});
+sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const depthMat=new THREE.ShaderMaterial({
+  vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float v=clamp(z/4.,0.,.999999);vec3 e=fract(v*vec3(1.,255.,65025.));e-=e.yzz*vec3(1./255.,1./255.,0.);gl_FragColor=vec4(e,1.);}'});
+function canvas(label){
+  const f=document.createElement('figure'), c=document.createElement('canvas'), t=document.createElement('figcaption');
+  c.width=CW;c.height=CH;t.textContent=label+' (swipe for more)';f.append(c,t);$('cams').append(f);
+  return c.getContext('2d',{willReadFrequently:true});
+}
+function rgbd(name,pos,target,up){
+  const cam=new THREE.PerspectiveCamera(VFOV,CW/CH,.05,4);
+  if(pos){cam.position.set(...pos);cam.up.set(...up);cam.lookAt(...target);}
+  return {name,cam,color:canvas(name+' colour'),depthView:canvas(name+' depth'),depth:new Float32Array(CW*CH)};
+}
+const cams=[rgbd('Overhead',[.42,0,.92],[.42,0,0],[1,0,0]), rgbd('Side',[.98,-.55,.6],[.38,0,0],[0,0,1])];
+const gray=document.createElement('canvas');gray.width=CW;gray.height=CH;
+const g2=gray.getContext('2d',{willReadFrequently:true});
+const noise=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function capture(c){
+  c.cam.updateMatrixWorld();
+  const bg=scene.background;
+  sensor.render(scene,c.cam);c.color.drawImage(sensor.domElement,0,0);
+  scene.background=null;scene.overrideMaterial=depthMat;sensor.setClearColor(0x000000,1);
+  sensor.render(scene,c.cam);
+  scene.overrideMaterial=null;scene.background=bg;
+  g2.drawImage(sensor.domElement,0,0);
+  const px=g2.getImageData(0,0,CW,CH).data, view=c.depthView.createImageData(CW,CH);
+  for(let i=0;i<CW*CH;i++){
+    let z=4*(px[4*i]/255+px[4*i+1]/65025+px[4*i+2]/16581375);
+
+    if(z>0){z+=noise()*.003*z*z;if(Math.random()<.01)z=0;}     // assumed noise model: sigma = 3 mm x (z in m)^2, 1% holes
+
+    c.depth[i]=z;
+    const v=z>0?clamp(255*(1.2-z)/.55,0,255):0;
+    view.data.set([v,v,v,255],4*i);
+  }
+  c.depthView.putImageData(view,0,0);
+
+  const img=c.color.getImageData(0,0,CW,CH);
+  for(let i=0;i<img.data.length;i+=4){const n=noise()*4;img.data[i]+=n;img.data[i+1]+=n;img.data[i+2]+=n;}
+  c.color.putImageData(img,0,0);
+
+}
+
+
+// ---------- detection (uses only camera images, depth and camera pose) ----------
+const HSV={red:[[0,8],[170,180]],yellow:[[18,35]],green:[[45,85]],blue:[[100,130]]};
+function blobs(c){
+  const src=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat();
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const out=[], v=new THREE.Vector3();
+  for(const [color,ranges] of Object.entries(HSV)){
+    const mask=cv.Mat.zeros(CH,CW,cv.CV_8U);
+    for(const [a,b] of ranges){
+      const lo=new cv.Mat(CH,CW,hsv.type(),[a,110,45,0]), hi=new cv.Mat(CH,CW,hsv.type(),[b,255,255,255]), m=new cv.Mat();
+      cv.inRange(hsv,lo,hi,m);cv.bitwise_or(mask,m,mask);lo.delete();hi.delete();m.delete();
+    }
+    const contours=new cv.MatVector(), hier=new cv.Mat();
+    cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+    for(let k=0;k<contours.size();k++){
+      const cnt=contours.get(k);
+      if(cv.contourArea(cnt)>30){
+        const fill=cv.Mat.zeros(CH,CW,cv.CV_8U);
+        cv.drawContours(fill,contours,k,new cv.Scalar(255),-1);
+        const r=cv.boundingRect(cnt), pts=[];
+        for(let y=r.y;y<r.y+r.height;y++)for(let x=r.x;x<r.x+r.width;x++){
+          const i=y*CW+x, z=c.depth[i];
+          if(!z||!fill.data[i]||!mask.data[i])continue;
+          v.set((x+.5-CW/2)*z/FX,-(y+.5-CH/2)*z/FY,-z).applyMatrix4(c.cam.matrixWorld);
+          if(v.z>.01&&v.z<.12)pts.push([v.x,v.y,v.z]);
+        }
+        if(pts.length>20){
+          out.push({color,pts,cam:c.name});
+          c.color.strokeStyle='#fff';c.color.lineWidth=1;c.color.strokeRect(r.x,r.y,r.width,r.height);
+        }
+      }
+      cnt.delete();
+    }
+    mask.delete();contours.delete();hier.delete();
+  }
+  src.delete();rgb.delete();hsv.delete();
+  return out;
+}
+const pct=(a,p)=>a[Math.floor(p*(a.length-1))];
+function measure(color,pts){
+  const zs=pts.map(p=>p[2]).sort((a,b)=>a-b), height=pct(zs,.97);
+  const top=pts.filter(p=>p[2]>height-.006), use=top.length>25?top:pts;
+  let best;                                       // smallest-area rectangle around the top points
+  for(let d=0;d<90;d+=2){
+    const a=d*PI/180, co=Math.cos(a), si=Math.sin(a);
+    const u=use.map(p=>p[0]*co+p[1]*si).sort((m,n)=>m-n), w=use.map(p=>-p[0]*si+p[1]*co).sort((m,n)=>m-n);
+    const U=[pct(u,.01),pct(u,.99)], W=[pct(w,.01),pct(w,.99)], area=(U[1]-U[0])*(W[1]-W[0]);
+    if(!best||area<best.area)best={area,a,U,W,co,si};
+  }
+  const {a,U,W,co,si}=best, um=(U[0]+U[1])/2, wm=(W[0]+W[1])/2, du=U[1]-U[0], dw=W[1]-W[0];
+  return {color,x:um*co-wm*si,y:um*si+wm*co,height,du,dw,axis:du<=dw?a:a+PI/2,square:Math.max(du,dw)<1.25*Math.min(du,dw)};
+}
+let found=[];
+function detect(){
+  sync();
+  const groups=[];
+  for(const c of cams){
+    capture(c);
+    for(const b of blobs(c)){
+      const mid=[0,1].map(k=>b.pts.reduce((s,p)=>s+p[k],0)/b.pts.length);
+      const g=groups.find(g=>g.color===b.color&&Math.hypot(g.mid[0]-mid[0],g.mid[1]-mid[1])<.07);
+      if(g)g.pts.push(...b.pts);else groups.push({color:b.color,mid,pts:b.pts});
+    }
+  }
+  found=groups.map(g=>measure(g.color,g.pts));
+  $('info').textContent='Detected: '+(found.map(f=>`${f.color} (${f.x.toFixed(2)}, ${f.y.toFixed(2)}) ${(100*f.du).toFixed(1)}×${(100*f.dw).toFixed(1)}×${(100*f.height).toFixed(1)} cm`).join(' · ')||'nothing');
+  return found;
+}
+
+
+// wrist camera: third view used to refine the grasp from above
+const wristCam=rgbd('Wrist');
+function lookFromWrist(target){
+  sync();
+  const i=model.ngeom-objects.length-3, p=meshes[i].position, q=meshes[i].quaternion;
+  wristCam.cam.position.copy(p).add(new THREE.Vector3(.085,0,-.04).applyQuaternion(q));
+  wristCam.cam.up.set(1,0,0);wristCam.cam.lookAt(new THREE.Vector3(0,0,.2).applyQuaternion(q).add(p));
+  capture(wristCam);
+  return blobs(wristCam).filter(b=>b.color===target.color).map(b=>measure(b.color,b.pts))
+    .filter(f=>Math.hypot(f.x-target.x,f.y-target.y)<.11)[0]||null;
+}
+
+// ---------- task: imitation learning ----------
+const PARK={theta:2.9,r:.3,z:.3,roll:0,grip:.04}, READY={x:.35,y:0,z:.22}, TICK=.1, STEP=.03;
+let sel=null, goal=null, net=null, run=null, pre=[], expertDemo=true, losses=[];
+const info=$('info');
+const clip=(v,a=3)=>clamp(v,-a,a);
+const cartesian=(p,roll,grip)=>ik({theta:Math.atan2(p.y,p.x),r:clamp(Math.hypot(p.x,p.y),.22,.62),z:p.z,roll,grip});
+
+// ----- the teacher: a hand-written rule. The network only ever sees its inputs and outputs -----
+function expert(s){
+  const {p,o,d,zg}=s;
+  const to=(x,y,z,close)=>({x,y,z,close});
+  if(s.retry)return to(p.x,p.y,.2,false);
+  if(s.holding){
+    const dd=Math.hypot(p.x-d.x,p.y-d.y);
+    if(dd>.015)return p.z<.17?to(p.x,p.y,.2,true):to(d.x,d.y,.2,true);
+    if(p.z<=zg+.012&&dd<.008)return to(d.x,d.y,zg+.004,false);
+    return to(d.x,d.y,zg+.004,true);
+  }
+  if(Math.hypot(o.x-d.x,o.y-d.y)<.03)return s.opened?to(p.x,p.y,.2,false):to(p.x,p.y,p.z,false);
+  const dist=Math.hypot(p.x-o.x,p.y-o.y);
+  if(dist>.012)return p.z<.14?to(p.x,p.y,.2,false):to(o.x,o.y,.2,false);
+  return to(o.x,o.y,zg,p.z<zg+.006&&dist<.008);
+}
+function label(s){                       // expert action: bounded movement + gripper command
+  const g=expert(s), d=[g.x-s.p.x,g.y-s.p.y,g.z-s.p.z], k=Math.min(1,STEP/Math.max(1e-9,...d.map(Math.abs)));
+  return [d[0]*k/STEP,d[1]*k/STEP,d[2]*k/STEP,g.close?1:0];
+}
+function features(s){
+  const {p,o,d,zg}=s;
+  const pair=(a,b,near)=>{const x=a.x-b.x,y=a.y-b.y;return [x/.3,y/.3,clip(x/.02),clip(y/.02),clip(Math.hypot(x,y)/near,4)];};
+  return [p.x/.5,p.y/.4,p.z/.2,clip((p.z-zg)/.01),clip((p.z-.17)/.015),clip((p.z-.14)/.015),
+    ...pair(o,p,.012),...pair(d,p,.015),clip(Math.hypot(o.x-d.x,o.y-d.y)/.03,4),
+    s.holding?1:0,s.retry?1:0,s.opened?1:0];
+}
+const NF=features({p:{x:0,y:0,z:0},o:{x:0,y:0},d:{x:0,y:0},zg:0}).length;
+
+// ----- a fast kinematic copy of the task, used only to create practice situations -----
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const spot=()=>({x:rnd(.27,.55),y:rnd(-.3,.3)});
+function randomState(){
+  const o=spot(), d=spot(), zg=.022, near=(c,r)=>({x:c.x+rnd(-r,r),y:c.y+rnd(-r,r)});
+  const kind=Math.random(), s={o,d,zg,holding:false,retry:false,opened:true};
+  const height=()=>Math.random()<.4?rnd(zg,zg+.03):Math.random()<.5?rnd(.12,.22):rnd(zg,.24);
+  let xy;
+  if(kind<.4){xy=Math.random()<.6?near(o,.025):spot();s.opened=Math.random()<.9;}
+  else if(kind<.8){xy=Math.random()<.6?near(d,.025):spot();s.holding=true;s.opened=false;}
+  else if(kind<.92){s.o=near(d,.02);xy=near(s.o,.012);s.opened=Math.random()<.5;}
+  else{xy=near(o,.04);s.retry=true;s.opened=Math.random()<.5;}
+  s.p={x:xy.x,y:xy.y,z:height()};
+  if(s.holding)s.o={x:s.p.x,y:s.p.y};
+  return s;
+}
+function practice(policy,collect){        // let the student act in the fast copy; the teacher labels what it meets (DAgger)
+  const s={p:{...READY},o:spot(),d:spot(),zg:.022,holding:false,retry:false,opened:true};
+  let shut=0, done=false;
+  for(let k=0;k<160&&!done;k++){
+    collect(s);
+    const a=policy(features(s));
+    s.p={x:s.p.x+a[0]*STEP,y:s.p.y+a[1]*STEP,z:clamp(s.p.z+a[2]*STEP,.015,.25)};
+    const close=a[3]>.5;
+    if(close){shut++;s.opened=false;if(!s.holding&&shut>=4&&Math.hypot(s.p.x-s.o.x,s.p.y-s.o.y)<.012&&s.p.z<s.zg+.012)s.holding=true;}
+    else{if(shut)s.opened=false;shut=0;s.holding=false;if(!s.opened&&++s.wait>=3){s.opened=true;s.wait=0;}else s.wait=s.wait||1;}
+    if(s.holding)s.o={x:s.p.x,y:s.p.y};
+    done=!s.holding&&Math.hypot(s.o.x-s.d.x,s.o.y-s.d.y)<.03&&s.p.z>.18;
+  }
+}
+
+// ----- the student: a small neural network -----
+function makeNet(){
+  const m=tf.sequential();
+  m.add(tf.layers.dense({units:96,activation:'relu',inputShape:[NF]}));
+  m.add(tf.layers.dense({units:96,activation:'relu'}));
+  m.add(tf.layers.dense({units:96,activation:'relu'}));
+  m.add(tf.layers.dense({units:4}));
+  return m;
+}
+function compile(m){                      // copy the weights into plain JavaScript for fast control
+  const w=m.getWeights().map(t=>({d:t.dataSync().slice(),shape:t.shape}));
+  return x=>{
+    let a=x;
+    for(let l=0;l<w.length;l+=2){
+      const [n,out]=w[l].shape, W=w[l].d, b=w[l+1].d, y=new Array(out);
+      for(let j=0;j<out;j++){let v=b[j];for(let i=0;i<n;i++)v+=a[i]*W[i*out+j];y[j]=l<w.length-2?Math.max(0,v):v;}
+      a=y;
+    }
+    return [clip(a[0],1),clip(a[1],1),clip(a[2],1),1/(1+Math.exp(-a[3]))];
+  };
+}
+const chart=$('chart').getContext('2d');
+function plot(){
+  const w=300,h=90;chart.clearRect(0,0,w,h);if(losses.length<2)return;
+  const lg=losses.map(v=>Math.log10(v)), lo=Math.min(...lg), hi=Math.max(...lg);
+  chart.strokeStyle='#59a9ff';chart.lineWidth=2;chart.beginPath();
+  lg.forEach((v,i)=>{const x=i/(lg.length-1)*w, y=6+(hi-v)/(hi-lo||1)*(h-12);i?chart.lineTo(x,y):chart.moveTo(x,y);});chart.stroke();
+}
+let data_x=[], data_y=[];
+function demonstrations(n){
+  data_x=[];data_y=[];
+  for(let i=0;i<n;i++){const s=randomState();data_x.push(features(s));data_y.push(label(s));}
+  info.textContent=`Teacher examples: ${data_x.length}. Each one is a situation (${NF} numbers) and the teacher's action (4 numbers).`;
+}
+async function fit(m,opt,epochs,title,scale=1){
+  const n=data_x.length, X=tf.tensor2d(data_x), Y=tf.tensor2d(data_y), B=512;
+  for(let e=0;e<epochs;e++){
+    const order=Array.from(tf.util.createShuffledIndices(n));
+    let total=0,count=0;
+    opt.learningRate=scale*.004*Math.pow(.08,e/epochs);
+    for(let i=0;i+B<=n;i+=B){
+      const idx=tf.tensor1d(order.slice(i,i+B),'int32'), x=tf.gather(X,idx), y=tf.gather(Y,idx);
+      const loss=opt.minimize(()=>{
+        const out=m.apply(x);
+        const move=tf.losses.meanSquaredError(y.slice([0,0],[-1,3]),out.slice([0,0],[-1,3]));
+        const grip=tf.losses.sigmoidCrossEntropy(y.slice([0,3],[-1,1]),out.slice([0,3],[-1,1]));
+        return move.add(grip.mul(.3));
+      },true);
+      total+=loss.dataSync()[0];count++;
+      tf.dispose([idx,x,y,loss]);
+      if(count%8===0)await tf.nextFrame();
+    }
+    losses.push(total/count);plot();say(`${title}: epoch ${e+1}/${epochs}, error ${(total/count).toFixed(4)}`);
+    await tf.nextFrame();
+  }
+  tf.dispose([X,Y]);
+}
+let training=false;
+async function train(opts={}){
+  if(training||run)return;
+  const {examples=20000,epochs=10,rounds=2}=opts;
+  training=true;buttons();losses=[];
+  try{
+    if(!data_x.length||data_x.length<examples)demonstrations(examples);
+    const m=makeNet(), opt=tf.train.adam(.004);
+    await fit(m,opt,epochs,'Imitating the teacher');
+    for(let r=1;r<=rounds;r++){
+      say(`Practice round ${r}: the student acts, the teacher corrects…`);await tf.nextFrame();
+      const policy=compile(m), extra=[];
+      for(let k=0;k<250;k++)practice(policy,s=>extra.push([features(s),label(s)]));
+      for(const [x,y] of extra){data_x.push(x);data_y.push(y);}
+      await fit(m,opt,Math.ceil(epochs/3),`Correction round ${r}`,.35);
+    }
+    net=compile(m);m.dispose();opt.dispose();
+    say('Training finished. Press "Run learned".');
+    info.textContent=`Trained on ${data_x.length} examples.`;
+    data_x=[];data_y=[];
+  }catch(err){say('Training failed: '+(err?.message||err));console.error(err);}
+  training=false;buttons();
+}
+
+// ----- running a policy in the real physics -----
+function park(){
+  const q=ik(PARK);q.forEach((v,i)=>{data.ctrl[i]=v;});for(let i=0;i<7;i++)data.qpos[i]=q[i];mj.mj_forward(model,data);
+}
+function scene3(){
+  posts=[];objects=randomObjects();load();run=null;sel=null;goal=null;pre=[];park();sync();goalRing.visible=false;selRing.visible=false;detect();
+}
+function start(useExpert){
+  if(run||!sel||!goal||(!useExpert&&!net))return false;
+  detect();
+  const f=found.filter(f=>f.color===sel.color)[0];if(!f||!inReach(f.x,f.y))return false;
+  let truth=0;objects.forEach((o,i)=>{if(o.color===sel.color)truth=i;});   // grading only
+  const th=Math.atan2(f.y,f.x), roll=wrap(th+PI/2-f.axis,PI/2);
+  run={useExpert,truth,roll,dest:{...goal},t:0,tick:0,look:0,time:0,shut:0,retries:0,phase:'ready',from:null,to:null,
+    s:{p:{...READY},o:{x:f.x,y:f.y},d:{...goal},zg:clamp(f.height/2,.022,.03),holding:false,retry:false,opened:true},close:false};
+  pre=[{theta:Math.atan2(READY.y,READY.x),r:Math.hypot(READY.x,READY.y),z:READY.z,roll,grip:.04}];
+  run.pre={from:{...PARK},to:pre[0],t:0,T:2.2};
+  say(useExpert?'The teacher (written rule) is working…':'The trained network is working…');buttons();return true;
+}
+function finish(reason){
+  const p=truePos(run.truth), err=Math.hypot(p[0]-run.dest.x,p[1]-run.dest.y), ok=!reason&&err<.03&&p[2]<.07;
+  const r={ok,err,time:run.time,retries:run.retries,useExpert:run.useExpert};
+  say(`${ok?'Placed':'Failed'}: ${(100*err).toFixed(1)} cm from the target in ${run.time.toFixed(1)} s${run.retries?`, ${run.retries} retry`:''}${reason?' ('+reason+')':''}.`);
+  run=null;sel=null;goal=null;goalRing.visible=false;park();buttons();return r;
+}
+let lastResult=null;
+function observeAndAct(){
+  const s=run.s, q=data.qpos[5], v=data.qvel[5];
+  if(!run.close)s.holding=false;
+  else if(q>.008&&Math.abs(v)<.004&&run.shut>=3)s.holding=true;
+  if(q<=.008)s.holding=false;
+  if(run.close&&q<.004){if(!s.retry)run.retries++;s.retry=true;}
+  if(s.retry&&s.p.z>.14&&!run.close)s.retry=false;
+  s.opened=q>.033;
+  if(s.holding)s.o={x:s.p.x,y:s.p.y};
+  else if(s.p.z>.12&&--run.look<=0){              // wrist camera keeps the object position up to date
+    run.look=4;const w=lookFromWrist({color:objects[run.truth].color,x:s.o.x,y:s.o.y});
+    if(w)s.o={x:w.x,y:w.y};
+  }
+  const a=run.useExpert?label(s):net(features(s));
+  run.from={...s.p};
+  run.to={x:clamp(s.p.x+a[0]*STEP,.2,.6),y:clamp(s.p.y+a[1]*STEP,-.4,.4),z:clamp(s.p.z+a[2]*STEP,.018,.26)};
+  s.p={...run.to};run.close=a[3]>.5;run.shut=run.close?run.shut+1:0;
+}
+function controller(dt){
+  if(!run)return;
+  if(run.pre){
+    const k=run.pre;k.t+=dt;const u=Math.min(1,k.t/k.T), e=u*u*(3-2*u), p={};
+    for(const n of['theta','r','z','roll'])p[n]=k.from[n]+(k.to[n]-k.from[n])*e;p.grip=.04;
+    ik(p).forEach((v,i)=>{data.ctrl[i]=v;});
+    if(k.t>k.T+.4)run.pre=null;
+    return;
+  }
+  run.time+=dt;run.tick-=dt;
+  if(run.tick<=0){
+    const s=run.s;
+    if(!s.holding&&!run.close&&Math.hypot(s.o.x-s.d.x,s.o.y-s.d.y)<.03&&s.p.z>.18){lastResult=finish();return;}
+    if(run.time>45){lastResult=finish('time limit');return;}
+    run.tick=TICK;observeAndAct();
+  }
+  const u=1-clamp(run.tick/TICK,0,1), p={};
+  for(const n of['x','y','z'])p[n]=run.from[n]+(run.to[n]-run.from[n])*u;
+  const grip=clamp(data.ctrl[5]+clamp((run.close?0:.04)-data.ctrl[5],-.06*dt,.06*dt),0,.04);
+  const q=cartesian(p,run.roll,grip);if(q)q.forEach((v,i)=>{data.ctrl[i]=v;});
+}
+function advance(sec){const dt=model.opt.timestep;for(let n=Math.round(sec/dt);n>0;n--){controller(dt);mj.mj_step(model,data);}}
+function disturb(){
+  if(!run||run.s.holding||run.close){say('Press Disturb while a policy is approaching the object.');return false;}
+  const i=run.truth, p=truePos(i);
+  for(let k=0;k<100;k++){
+    const a=Math.random()*2*PI, d=.04+Math.random()*.02, x=p[0]+d*Math.cos(a), y=p[1]+d*Math.sin(a);
+    if(x<.28||x>.54||Math.abs(y)>.29||objects.some((o,j)=>j!==i&&Math.hypot(truePos(j)[0]-x,truePos(j)[1]-y)<.1))continue;
+    data.qpos[7+7*i]=x;data.qpos[8+7*i]=y;for(let j=0;j<6;j++)data.qvel[7+6*i+j]=0;mj.mj_forward(model,data);
+    say('Object pushed.');return true;
+  }
+  return false;
+}
+const inReach=(x,y)=>x>=.27&&x<=.55&&Math.abs(y)<=.3;
+
+// ----- compare teacher and student on the same scenes -----
+let comparing=false;
+function randomTask(){
+  scene3();
+  const f=found.filter(f=>inReach(f.x,f.y));if(!f.length)return null;
+  sel=f[Math.floor(Math.random()*f.length)];
+  for(let k=0;k<500;k++){const c=spot();if(found.every(o=>Math.hypot(o.x-c.x,o.y-c.y)>.12)){goal=c;goalRing.position.set(c.x,c.y,.003);goalRing.visible=true;return {objects:objects.map(o=>({...o})),sel:sel.color,goal:{...c}};}}
+  return null;
+}
+function replay(task){
+  posts=[];objects=task.objects.map(o=>({...o}));load();run=null;park();sync();detect();
+  sel=found.find(f=>f.color===task.sel);goal={...task.goal};goalRing.position.set(goal.x,goal.y,.003);goalRing.visible=true;
+}
+async function compare(n=10,fast=true){
+  if(!net||run||training)return null;
+  comparing=true;buttons();
+  const tally={teacher:{ok:0,time:0},student:{ok:0,time:0}};
+  for(let i=0;i<n;i++){
+    let task=null;while(!task)task=randomTask();
+    for(const [name,useExpert] of [['teacher',true],['student',false]]){
+      replay(task);lastResult=null;
+      if(start(useExpert)){while(run){advance(fast?.5:.1);await tf.nextFrame();}}
+      if(lastResult?.ok){tally[name].ok++;tally[name].time+=lastResult.time;}
+    }
+    const t=k=>`${tally[k].ok}/${i+1}${tally[k].ok?`, ${(tally[k].time/tally[k].ok).toFixed(1)} s`:''}`;
+    info.textContent=`Same ${i+1} scenes. Teacher: ${t('teacher')}. Learned: ${t('student')}.`;
+  }
+  comparing=false;say('Comparison finished.');buttons();return tally;
+}
+
+// ----- interface -----
+function buttons(){
+  const busy=!!run||training||comparing;
+  $('demo').disabled=busy||!sel||!goal;$('train').disabled=busy;$('learned').disabled=busy||!net||!sel||!goal;
+  $('cmp').disabled=busy||!net;$('reset').disabled=training||comparing;$('disturb').disabled=!run;
+}
+const ray=new THREE.Raycaster();
+function tap(x,y){
+  if(run||training||comparing)return;
+  const b=renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((x-b.left)/b.width*2-1,-(y-b.top)/b.height*2+1),camera);
+  let hit=null,bd=.045;
+  for(const f of found){const d=ray.ray.distanceToPoint(new THREE.Vector3(f.x,f.y,f.height/2));if(d<bd){bd=d;hit=f;}}
+  if(hit){sel=hit;say(`Selected the ${hit.color} cube. Now tap the floor.`);}
+  else{
+    const p=ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0,0,1),0),new THREE.Vector3());if(!p)return;
+    if(!inReach(p.x,p.y)){say('Tap in front of the robot, closer to the cubes.');return;}
+    if(found.some(f=>f!==sel&&Math.hypot(f.x-p.x,f.y-p.y)<.09)){say('Too close to another cube.');return;}
+    goal={x:p.x,y:p.y};goalRing.position.set(p.x,p.y,.003);goalRing.visible=true;
+    say(sel?'Ready: run the teacher or the learned network.':'Destination set. Now tap a cube.');
+  }
+  buttons();
+}
+const el=renderer.domElement, fingers=new Map();let moved=0,multi=false;
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);if(!fingers.size){moved=0;multi=false;}fingers.set(e.pointerId,[e.clientX,e.clientY]);if(fingers.size>1)multi=true;};
+el.onpointermove=e=>{
+  const old=fingers.get(e.pointerId);if(!old)return;
+  const now=[e.clientX,e.clientY];moved+=Math.hypot(now[0]-old[0],now[1]-old[1]);
+  if(fingers.size===1&&moved>8){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.1,1.5);}
+  else if(fingers.size===2){const o=[...fingers].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,4);}
+  fingers.set(e.pointerId,now);
+};
+el.onpointerup=e=>{if(fingers.delete(e.pointerId)&&!fingers.size&&!multi&&moved<=8)tap(e.clientX,e.clientY);};
+el.onpointercancel=e=>fingers.delete(e.pointerId);
+$('demo').onclick=()=>start(true);$('train').onclick=()=>train();$('learned').onclick=()=>start(false);
+$('cmp').onclick=()=>compare(10);$('disturb').onclick=disturb;
+$('reset').onclick=()=>{scene3();say('Tap a cube, then the floor.');buttons();};
+scene3();say('1. Tap a cube, then the floor: watch the teacher. 2. Train. 3. Run the learned network.');buttons();
+function resize(){const w=$('view').clientWidth,h=$('view').clientHeight;if(w&&h){renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}}
+new ResizeObserver(resize).observe($('view'));resize();
+let last,frames=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(last??now))/1000);last=now;
+  if(!comparing)advance(dt);sync();
+  if(!run&&!training&&!comparing&&++frames%30===0)cams.forEach(capture);
+  const t=sel;selRing.visible=!!t&&!run;if(t)selRing.position.set(t.x,t.y,.004);
+  placeCamera();renderer.render(scene,camera);requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.sim={advance,start,train,compare,disturb,reset:scene3,
+  auto:()=>{let t=null;while(!t)t=randomTask();buttons();return t;},running:()=>!!run,result:()=>lastResult,trained:()=>!!net,
+  status:()=>$('status').textContent,info:()=>info.textContent,
+  run1:useExpert=>{if(!start(useExpert))return null;for(let i=0;i<600&&run;i++)advance(.2);return lastResult;}};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));console.error(err);});
+</script><script src="toolbar.js" data-goal="A network learns to copy a written teacher." data-controls="Tap a cube, then the floor. Run teacher shows the rule. Train teaches the network. Run learned shows the result. Disturb pushes the object. Compare 10 compares both. Reset makes a new scene."></script>
+</body></html>

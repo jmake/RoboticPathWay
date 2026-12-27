@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage 10 - Calibrate and Open a Cabinet</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#view{flex:1;min-height:0;position:relative}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.panel{padding:8px 10px 14px;max-height:56%;overflow-y:auto;flex:none}
+#title{font-weight:700;margin:8px 0 4px}#text{font-size:13px;margin:0 0 6px}
+button.on{background:#2f7de1}
+table{border-collapse:collapse;font-size:12px;margin-bottom:6px}td,th{border:1px solid #444b55;padding:2px 6px;text-align:right}
+#status,#info{margin:0 0 6px;overflow-wrap:anywhere}
+#info{font-size:12px;color:#aab2bd}
+.row{display:flex;gap:6px}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button:disabled{opacity:.4}
+#move{background:#2f7de1}
+#cams{display:flex;gap:4px;overflow-x:auto;margin-bottom:6px}
+#cams figure{margin:0;flex:0 0 100%;max-width:420px}
+#cams:empty{display:none}
+#cams canvas{width:100%;display:block;background:#000}
+#cams figcaption{font-size:11px;color:#aab2bd}
+</style></head><body>
+<div id="view"></div>
+<div class="panel">
+<div class="row"><button id="intr" disabled>Intrinsic</button><button id="extr" disabled>Extrinsic</button><button id="hand" disabled>Hand-eye</button></div>
+<div class="row" style="margin-top:6px"><button id="next" disabled>Next</button><button id="autoBtn" disabled>Auto</button></div>
+<div class="row" style="margin-top:6px"><button id="drawer" disabled>Open drawer</button><button id="door" disabled>Open door</button><button id="reset" disabled>Reset</button></div>
+<div class="row" style="margin-top:6px"><button id="mode" disabled>Values: after calibration</button></div>
+<p id="state" style="font-size:12px;color:#aab2bd;margin:6px 0 0"></p>
+<p id="title">Loading…</p><p id="text"></p><table id="table"></table><p id="info"></p><div id="cams"></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script type="module">
+const STAGE=10;
+const $=id=>document.getElementById(id);
+const say=t=>{$('title').textContent=t;};
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+
+say('Loading OpenCV.js (about 10 MB)…');
+let cv=window.cv;
+if(!cv)throw new Error('OpenCV.js did not load');
+if(!cv.Mat)cv=await new Promise(res=>cv.then(m=>{delete m.then;res(m);}));
+
+
+// ---------- robot and scene ----------
+const H=.3, L1=.4, L2=.4, TOOL=.18;       // shoulder height, link lengths, wrist to grasp point (m)
+const COLORS={red:'.84 .16 .16 1',yellow:'.95 .76 0 1',green:'.16 .62 .23 1',blue:'.11 .37 .84 1'};
+let objects=[];
+function randomObjects(){
+  const kinds=['cube','box','cylinder','sphere'], names=Object.keys(COLORS), out=[];
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const mix=kinds.slice().sort(()=>Math.random()-.5);
+  names.forEach((color,i)=>{
+    let x,y,tries=0;
+    do{const r=rnd(.32,.55),t=rnd(-.75,.75);x=r*Math.cos(t);y=r*Math.sin(t);tries++;}
+    while(tries<300&&out.some(o=>Math.hypot(o.x-x,o.y-y)<.15));
+    const kind=mix[i], s=rnd(.02,.026);
+    const size=kind==='cube'?[s,s,s]:kind==='box'?[rnd(.033,.042),rnd(.017,.022),rnd(.018,.024)]
+      :kind==='cylinder'?[s,rnd(.024,.032)]:[rnd(.023,.028)];
+    out.push({color,kind,size,x,y,yaw:rnd(-PI/2,PI/2)});
+  });
+  return out;
+}
+function defaultObjects(){
+  return [['red',.45,.16,.4],['yellow',.38,-.04,-.3],['green',.46,-.22,.1]]
+    .map(([color,x,y,yaw])=>({color,kind:'cube',size:[.022,.022,.022],x,y,yaw}));
+}
+const halfHeight=o=>o.kind==='sphere'?o.size[0]:o.kind==='cylinder'?o.size[1]:o.size[2];
+function buildXML(){
+  const bodies=objects.map((o,i)=>{
+    const type=o.kind==='cube'?'box':o.kind, roll=o.kind==='sphere'?'condim="6" friction="1.5 .05 .01"':'condim="4" friction="1.5 .05 .001"';
+    return `<body name="obj${i}" pos="${o.x} ${o.y} ${halfHeight(o)+.001}" euler="0 0 ${o.yaw}"><freejoint/>
+<geom type="${type}" size="${o.size.join(' ')}" mass=".05" rgba="${COLORS[o.color]}" ${roll}/></body>`;}).join('');
+  const finger=(name,s)=>`<body name="${name}" pos="0 ${s*.006} .155" gravcomp="1"><joint name="${name}" type="slide" axis="0 ${s} 0" range="0 .04" damping="2" armature=".1"/>
+<geom type="box" contype="3" size=".012 .006 .04" rgba=".2 .2 .22 1" mass=".03" condim="4" friction="1.8 .05 .001" solref=".004 1" solimp=".95 .99 .001" priority="1"/></body>`;
+  return `<mujoco><compiler angle="radian"/>
+<option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+<worldbody>
+<geom type="plane" size="1.2 1.2 .1" rgba=".62 .63 .65 1"/>
+<geom type="cylinder" pos="0 0 .14" size=".07 .14" rgba=".45 .47 .5 1" contype="0" conaffinity="0"/>
+<body pos="0 0 ${H}" gravcomp="1"><joint name="base" axis="0 0 1" damping="3" armature=".05"/>
+ <geom type="sphere" size=".06" rgba=".3 .32 .36 1" mass="1"/>
+ <body gravcomp="1"><joint name="shoulder" axis="0 1 0" damping="3" armature=".05"/>
+  <geom type="capsule" fromto="0 0 0 0 0 ${L1}" size=".035" rgba=".85 .86 .88 1" mass="1"/>
+  <body pos="0 0 ${L1}" gravcomp="1"><joint name="elbow" axis="0 1 0" damping="2" armature=".04"/>
+   <geom type="capsule" fromto="0 0 0 0 0 ${L2}" size=".03" rgba=".75 .77 .8 1" mass=".8"/>
+   <body pos="0 0 ${L2}" gravcomp="1"><joint name="wrist" axis="0 1 0" damping="1" armature=".02"/>
+    <geom type="sphere" size=".035" rgba=".3 .32 .36 1" mass=".2"/>
+    <body gravcomp="1"><joint name="roll" axis="0 0 1" damping=".5" armature=".01"/>
+     <geom type="box" contype="3" pos="0 0 .095" size=".022 .05 .02" rgba=".3 .32 .36 1" mass=".2"/>
+     ${finger('left',1)}${finger('right',-1)}
+</body></body></body></body></body>
+${cabinetXML()}
+</worldbody>
+<actuator>
+<position joint="base" kp="900" kv="60" forcerange="-120 120"/>
+<position joint="shoulder" kp="1500" kv="90" forcerange="-200 200"/>
+<position joint="elbow" kp="900" kv="50" forcerange="-100 100"/>
+<position joint="wrist" kp="300" kv="15" forcerange="-40 40"/>
+<position joint="roll" kp="60" kv="3" forcerange="-10 10"/>
+<position joint="left" kp="300" kv="15" forcerange="-3 3"/>
+<position joint="right" kp="300" kv="15" forcerange="-3 3"/>
+</actuator></mujoco>`;
+}
+
+// ---------- cabinet: a drawer on a slide joint and a door on a hinge ----------
+let cabinet={x:0,y:0,yaw:0};
+const BODY='rgba=".84 .82 .78 1"', PANEL='rgba=".93 .92 .9 1"', METAL='rgba=".45 .46 .5 1"';
+function cabinetXML(){
+  const fixed=(pos,size)=>`<geom type="box" pos="${pos}" size="${size}" ${BODY} contype="0" conaffinity="2"/>`;
+  const panel=(pos,size)=>`<geom type="box" pos="${pos}" size="${size}" ${PANEL} contype="0" conaffinity="2" mass=".2"/>`;
+  const handle=(y,rgba)=>`<geom type="box" pos="-.075 ${y} .14" size=".009 .04 .009" rgba="${rgba}" mass=".03" condim="4" friction="1.5 .05 .001"/>
+<geom type="box" pos="-.0425 ${y+.034} .14" size=".0325 .004 .004" ${METAL} contype="0" conaffinity="0" mass=".005"/>
+<geom type="box" pos="-.0425 ${y-.034} .14" size=".0325 .004 .004" ${METAL} contype="0" conaffinity="0" mass=".005"/>`;
+  return `<body pos="${.575+cabinet.x} ${cabinet.y} 0" euler="0 0 ${cabinet.yaw}">
+${fixed('.085 .0 .184','.074 .23 .006')}${fixed('.085 0 .006','.074 .23 .006')}${fixed('.165 0 .095','.006 .23 .095')}
+${fixed('.085 .226 .095','.074 .006 .095')}${fixed('.085 -.226 .095','.074 .006 .095')}${fixed('.085 0 .095','.074 .006 .095')}
+<body><joint name="drawer" type="slide" axis="-1 0 0" range="0 .15" damping="3" frictionloss=".4"/>
+ ${panel('0 -.112 .095','.01 .1 .083')}${panel('.07 -.112 .035','.06 .09 .004')}${panel('.07 -.206 .065','.06 .004 .03')}${panel('.07 -.018 .065','.06 .004 .03')}
+ ${handle(-.112,COLORS.blue)}
+</body>
+<body pos="0 .22 0"><joint name="door" type="hinge" axis="0 0 -1" range="0 1.75" damping=".3" frictionloss=".05"/>
+ ${panel('0 -.108 .095','.01 .106 .083')}
+ ${handle(-.15,COLORS.red)}
+</body></body>`;
+}
+// ---------- inverse kinematics (analytic, gripper pointing down) ----------
+// pose: theta = base angle, r = distance from base, z = grasp point height, roll, grip
+function ik({theta,r,z,roll,grip}){
+  const dz=z+TOOL-H, c=(r*r+dz*dz-L1*L1-L2*L2)/(2*L1*L2);
+  if(Math.abs(c)>1)return null;
+  const q2=Math.acos(c), q1=Math.atan2(r,dz)-Math.atan2(L2*Math.sin(q2),L1+L2*Math.cos(q2));
+  return [theta,q1,q2,PI-q1-q2,roll,grip,grip];
+}
+
+// ---------- three.js ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20252c);
+scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
+const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
+sun.shadow.bias=-.0005;scene.add(sun);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
+const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
+let yaw=-.55,pitch=.65,dist=1.7;
+const look=new THREE.Vector3(.25,0,.12);
+function placeCamera(){
+  const d=dist*Math.max(1,.95/camera.aspect);
+  camera.position.set(look.x+d*Math.cos(pitch)*Math.cos(yaw),look.y+d*Math.cos(pitch)*Math.sin(yaw),look.z+d*Math.sin(pitch));
+  camera.lookAt(look);
+}
+function marker(color,inner,outer){
+  const m=new THREE.Mesh(new THREE.RingGeometry(inner,outer,32),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,depthTest:false}));
+  m.layers.set(1);m.visible=false;m.renderOrder=5;scene.add(m);return m;   // layer 1: hidden from robot cameras
+}
+const selRing=marker(0xffffff,.042,.052), goalRing=marker(0xff3df2,.028,.045);
+
+let model,data,meshes=[];
+function geomMesh(type,size,rgba){
+  let g;
+  if(type===0)g=new THREE.PlaneGeometry(size[0]*2,size[1]*2);
+  else if(type===2)g=new THREE.SphereGeometry(size[0],32,20);
+  else if(type===3){g=new THREE.CapsuleGeometry(size[0],size[1]*2,8,20);g.rotateX(PI/2);}
+  else if(type===5){g=new THREE.CylinderGeometry(size[0],size[0],size[1]*2,32);g.rotateX(PI/2);}
+  else g=new THREE.BoxGeometry(size[0]*2,size[1]*2,size[2]*2);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:new THREE.Color().setRGB(rgba[0],rgba[1],rgba[2],THREE.SRGBColorSpace),roughness:.75}));
+  m.castShadow=type!==0;m.receiveShadow=true;return m;
+}
+function load(){
+  if(data){data.delete();model.delete();}
+  meshes.forEach(m=>{scene.remove(m);m.geometry.dispose();m.material.dispose();});
+  mj.FS.writeFile('/scene.xml',buildXML());
+  model=mj.MjModel.loadFromXML('/scene.xml');data=new mj.MjData(model);
+  meshes=[];
+  for(let i=0;i<model.ngeom;i++){
+    const m=geomMesh(model.geom_type[i],Array.from(model.geom_size.slice(3*i,3*i+3)),Array.from(model.geom_rgba.slice(4*i,4*i+4)));
+    scene.add(m);meshes.push(m);
+  }
+  objects.forEach((o,i)=>{o.geom=model.ngeom-objects.length+i;meshes[o.geom].userData.obj=i;});
+}
+const truePos=i=>Array.from(data.geom_xpos.slice(3*objects[i].geom,3*objects[i].geom+3));
+function trueGrasp(i){                       // exact simulator state (stages 1 and 2, and scoring)
+  const o=objects[i], p=truePos(i), R=data.geom_xmat.slice(9*o.geom,9*o.geom+9), heading=Math.atan2(R[3],R[0]);
+  const narrowY=o.kind==='box'&&o.size[0]>o.size[1];
+  return {x:p[0],y:p[1],height:2*halfHeight(o),axis:heading+(narrowY?PI/2:0),square:o.kind!=='box'};
+}
+function sync(){
+  const M=new THREE.Matrix4();
+  meshes.forEach((m,i)=>{
+    const p=data.geom_xpos, R=data.geom_xmat.slice(9*i,9*i+9);
+    m.position.set(p[3*i],p[3*i+1],p[3*i+2]);
+    M.set(R[0],R[1],R[2],0, R[3],R[4],R[5],0, R[6],R[7],R[8],0, 0,0,0,1);
+    m.quaternion.setFromRotationMatrix(M);
+  });
+  scene.updateMatrixWorld();
+}
+
+
+// ---------- robot cameras (modelled on a RealSense D435 colour stream, depth aligned to colour) ----------
+const CW=848, CH=480, VFOV=42.5;
+const FY=CH/2/Math.tan(VFOV*PI/360), FX=FY;
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});
+sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const depthMat=new THREE.ShaderMaterial({
+  vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float v=clamp(z/4.,0.,.999999);vec3 e=fract(v*vec3(1.,255.,65025.));e-=e.yzz*vec3(1./255.,1./255.,0.);gl_FragColor=vec4(e,1.);}'});
+function canvas(label){
+  const f=document.createElement('figure'), c=document.createElement('canvas'), t=document.createElement('figcaption');
+  c.width=CW;c.height=CH;t.textContent=label;f.append(c,t);$('cams').append(f);
+  return c.getContext('2d',{willReadFrequently:true});
+}
+function rgbd(name,pos,target,up){
+  const cam=new THREE.PerspectiveCamera(VFOV,CW/CH,.05,4);
+  if(pos){cam.position.set(...pos);cam.up.set(...up);cam.lookAt(...target);}
+  return {name,cam,color:canvas(name+' colour'),depthView:canvas(name+' depth'),depth:new Float32Array(CW*CH)};
+}
+const cams=[rgbd('Overhead',[.42,0,.92],[.42,0,0],[1,0,0]), rgbd('Side',[.05,-.62,.66],[.45,0,.05],[0,0,1])];
+const gray=document.createElement('canvas');gray.width=CW;gray.height=CH;
+const g2=gray.getContext('2d',{willReadFrequently:true});
+const noise=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function capture(c){
+  c.cam.updateMatrixWorld();
+  const bg=scene.background;
+  sensor.render(scene,c.cam);c.color.drawImage(sensor.domElement,0,0);
+  scene.background=null;scene.overrideMaterial=depthMat;sensor.setClearColor(0x000000,1);
+  sensor.render(scene,c.cam);
+  scene.overrideMaterial=null;scene.background=bg;
+  g2.drawImage(sensor.domElement,0,0);
+  const px=g2.getImageData(0,0,CW,CH).data, view=c.depthView.createImageData(CW,CH);
+  for(let i=0;i<CW*CH;i++){
+    let z=4*(px[4*i]/255+px[4*i+1]/65025+px[4*i+2]/16581375);
+
+    if(z>0){z+=noise()*.003*z*z;if(Math.random()<.01)z=0;}     // assumed noise model: sigma = 3 mm x (z in m)^2, 1% holes
+
+    c.depth[i]=z;
+    const v=z>0?clamp(255*(1.2-z)/.55,0,255):0;
+    view.data.set([v,v,v,255],4*i);
+  }
+  c.depthView.putImageData(view,0,0);
+
+  const img=c.color.getImageData(0,0,CW,CH);
+  for(let i=0;i<img.data.length;i+=4){const n=noise()*4;img.data[i]+=n;img.data[i+1]+=n;img.data[i+2]+=n;}
+  c.color.putImageData(img,0,0);
+
+}
+
+
+// ---------- detection (uses only camera images, depth and camera pose) ----------
+const HSV={red:[[0,8],[170,180]],yellow:[[18,35]],green:[[45,85]],blue:[[100,130]]};
+function blobs(c){
+  const src=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat();
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const out=[], v=new THREE.Vector3();
+  for(const [color,ranges] of Object.entries(HSV)){
+    const mask=cv.Mat.zeros(CH,CW,cv.CV_8U);
+    for(const [a,b] of ranges){
+      const lo=new cv.Mat(CH,CW,hsv.type(),[a,110,45,0]), hi=new cv.Mat(CH,CW,hsv.type(),[b,255,255,255]), m=new cv.Mat();
+      cv.inRange(hsv,lo,hi,m);cv.bitwise_or(mask,m,mask);lo.delete();hi.delete();m.delete();
+    }
+    const contours=new cv.MatVector(), hier=new cv.Mat();
+    cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+    for(let k=0;k<contours.size();k++){
+      const cnt=contours.get(k);
+      if(cv.contourArea(cnt)>30){
+        const fill=cv.Mat.zeros(CH,CW,cv.CV_8U);
+        cv.drawContours(fill,contours,k,new cv.Scalar(255),-1);
+        const r=cv.boundingRect(cnt), pts=[];
+        for(let y=r.y;y<r.y+r.height;y++)for(let x=r.x;x<r.x+r.width;x++){
+          const i=y*CW+x, z=c.depth[i];
+          if(!z||!fill.data[i]||!mask.data[i])continue;
+          v.set((x+.5-CW/2)*z/FX,-(y+.5-CH/2)*z/FY,-z).applyMatrix4(c.cam.matrixWorld);
+          if(v.z>.01&&v.z<.12)pts.push([v.x,v.y,v.z]);
+        }
+        if(pts.length>20){
+          out.push({color,pts,cam:c.name});
+          c.color.strokeStyle='#fff';c.color.lineWidth=1;c.color.strokeRect(r.x,r.y,r.width,r.height);
+        }
+      }
+      cnt.delete();
+    }
+    mask.delete();contours.delete();hier.delete();
+  }
+  src.delete();rgb.delete();hsv.delete();
+  return out;
+}
+const pct=(a,p)=>a[Math.floor(p*(a.length-1))];
+function measure(color,pts){
+  const zs=pts.map(p=>p[2]).sort((a,b)=>a-b), height=pct(zs,.97);
+  const top=pts.filter(p=>p[2]>height-.006), use=top.length>25?top:pts;
+  let best;                                       // smallest-area rectangle around the top points
+  for(let d=0;d<90;d+=2){
+    const a=d*PI/180, co=Math.cos(a), si=Math.sin(a);
+    const u=use.map(p=>p[0]*co+p[1]*si).sort((m,n)=>m-n), w=use.map(p=>-p[0]*si+p[1]*co).sort((m,n)=>m-n);
+    const U=[pct(u,.01),pct(u,.99)], W=[pct(w,.01),pct(w,.99)], area=(U[1]-U[0])*(W[1]-W[0]);
+    if(!best||area<best.area)best={area,a,U,W,co,si};
+  }
+  const {a,U,W,co,si}=best, um=(U[0]+U[1])/2, wm=(W[0]+W[1])/2, du=U[1]-U[0], dw=W[1]-W[0];
+  return {color,x:um*co-wm*si,y:um*si+wm*co,height,du,dw,axis:du<=dw?a:a+PI/2,square:Math.max(du,dw)<1.25*Math.min(du,dw)};
+}
+let found=[];
+function detect(){
+  sync();
+  const groups=[];
+  for(const c of cams){
+    capture(c);
+    for(const b of blobs(c)){
+      const mid=[0,1].map(k=>b.pts.reduce((s,p)=>s+p[k],0)/b.pts.length);
+      const g=groups.find(g=>g.color===b.color&&Math.hypot(g.mid[0]-mid[0],g.mid[1]-mid[1])<.07);
+      if(g)g.pts.push(...b.pts);else groups.push({color:b.color,mid,pts:b.pts});
+    }
+  }
+  found=groups.map(g=>measure(g.color,g.pts));
+  $('info').textContent='Detected: '+(found.map(f=>`${f.color} (${f.x.toFixed(2)}, ${f.y.toFixed(2)}) ${(100*f.du).toFixed(1)}×${(100*f.dw).toFixed(1)}×${(100*f.height).toFixed(1)} cm`).join(' · ')||'nothing');
+  return found;
+}
+
+
+const wristCam=rgbd('Wrist');
+// ---------- task: camera calibration, step by step ----------
+const PARK={theta:2.9,r:.3,z:.3,roll:0,grip:.04}, D2R=PI/180;
+const overhead=cams[0], side=cams[1], wrist=wristCam;
+const info=$('info'), table=$('table');
+let queue=[], step=null, cur=[2.9,0,0,0,0,.04,.04];
+function moveQ(q,T){queue.push({q,T});}
+function movePose(p,T){moveQ(ik(p),T);}
+function call(fn,wait=0){queue.push({fn,T:wait});}
+const idle=()=>!queue.length&&!step;
+function controller(dt){
+  if(!step){
+    if(!queue.length)return;
+    const n=queue.shift();
+    step={t:0,T:n.T||0,from:cur.slice(),to:n.q||cur.slice(),fn:n.fn};
+  }
+  step.t+=dt;
+  const s=step.T?Math.min(1,step.t/step.T):1, e=s*s*(3-2*s);
+  cur=step.from.map((v,i)=>i<5?v+(step.to[i]-v)*e:v+clamp(step.to[i]-v,-.06*dt,.06*dt));
+  if(step.T)for(let i=5;i<7;i++)cur[i]=clamp(data.ctrl[i]+clamp(step.to[i]-data.ctrl[i],-.06*dt,.06*dt),0,.04);
+  cur.forEach((v,i)=>{data.ctrl[i]=v;});
+  const settled=cur.slice(0,5).every((v,i)=>Math.abs(v-data.qpos[i])<.006);
+  if(s>=1&&(!step.T||settled||step.t>step.T+1.5)){const f=step.fn;step=null;if(f)f();}
+}
+function advance(sec){const dt=model.opt.timestep;for(let n=Math.round(sec/dt);n>0;n--){controller(dt);mj.mj_step(model,data);}}
+
+// ---------- printed markers (ArUco) ----------
+const dict=cv.getPredefinedDictionary(cv.DICT_4X4_50);
+function markerTexture(id){
+  const m=new cv.Mat();dict.generateImageMarker(id,200,m,1);
+  const c=document.createElement('canvas');c.width=c.height=300;const g=c.getContext('2d');
+  g.fillStyle='#fff';g.fillRect(0,0,300,300);
+  const img=g.createImageData(200,200);
+  for(let i=0;i<40000;i++){const v=m.data[i];img.data.set([v,v,v,255],4*i);}
+  g.putImageData(img,50,50);m.delete();
+  const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=8;return t;
+}
+function makeBoard(layout,size){          // layout: [id, x, y] in board coordinates (m)
+  const group=new THREE.Group(), points={};
+  for(const [id,x,y] of layout){
+    const m=new THREE.Mesh(new THREE.PlaneGeometry(size*1.5,size*1.5),new THREE.MeshBasicMaterial({map:markerTexture(id),side:THREE.DoubleSide}));
+    m.position.set(x,y,0);group.add(m);
+    points[id]=[[-1,1],[1,1],[1,-1],[-1,-1]].map(([a,b])=>[x+a*size/2,y+b*size/2,0]);
+  }
+  group.visible=false;scene.add(group);
+  return {group,points};
+}
+const grid=(cols,rows,size,gap)=>Array.from({length:cols*rows},(_,i)=>[i,(i%cols-(cols-1)/2)*(size*1.5+gap),((rows-1)/2-Math.floor(i/cols))*(size*1.5+gap)]);
+const bigBoard=makeBoard(grid(5,4,.042,.006),.042);
+const handBoard=makeBoard(grid(5,4,.028,.004),.028);
+const floorMarks=makeBoard([[10,.3,.2],[11,.48,.14],[12,.47,-.18],[13,.3,-.16],[14,.41,.01],[15,.49,-.05],[16,.23,.05],[17,.44,.28],[18,.42,-.28]],.05);
+const boards=[bigBoard,handBoard,floorMarks];
+function show(board){boards.forEach(b=>{b.group.visible=b===board;});}
+
+function detectMarkers(c,board){
+  const rgba=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), gray=new cv.Mat();
+  cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);
+  const par=new cv.aruco_DetectorParameters();par.cornerRefinementMethod=cv.CORNER_REFINE_SUBPIX;
+  const det=new cv.aruco_ArucoDetector(dict,par,new cv.aruco_RefineParameters(10,3,true));
+  const corners=new cv.MatVector(), ids=new cv.Mat();
+  det.detectMarkers(gray,corners,ids);
+  const obj=[], img=[];let n=0;
+  for(let i=0;i<corners.size();i++){
+    const id=ids.data32S[i], m=corners.get(i), pts=board.points[id];
+    if(pts){
+      n++;
+      for(let k=0;k<4;k++){obj.push(pts[k]);img.push([m.data32F[2*k],m.data32F[2*k+1]]);}
+    }
+    m.delete();
+  }
+  c.color.fillStyle='#00ff66';for(const [u,v] of img)c.color.fillRect(u-3,v-3,6,6);
+  rgba.delete();gray.delete();corners.delete();ids.delete();det.delete();
+  return {n,obj,img};
+}
+
+// ---------- camera models ----------
+const F=FY;
+const TRUE_INTR={fx:F,fy:F,cx:CW/2+14,cy:CH/2-9,k1:.12,k2:0};
+const GUESS_INTR={fx:F*1.2,fy:F*1.2,cx:CW/2,cy:CH/2,k1:0,k2:0};
+const IDEAL={fx:F,fy:F,cx:CW/2,cy:CH/2,k1:0,k2:0};
+const CV_FLIP=new THREE.Matrix4().makeScale(1,-1,-1);       // three.js camera axes to OpenCV camera axes
+const camPose=c=>{c.cam.updateMatrixWorld();return c.cam.matrixWorld.clone().multiply(CV_FLIP);};
+
+function undistort(xd,yd,m){
+  let x=xd,y=yd;
+  for(let i=0;i<12;i++){const r=x*x+y*y, s=1+m.k1*r+m.k2*r*r;x=xd/s;y=yd/s;}
+  return [x,y];
+}
+// wrist camera rigidly fixed to the gripper
+const WRIST_TRUE=(()=>{
+  const c=new THREE.PerspectiveCamera();c.position.set(.085,0,-.04);c.up.set(1,0,0);
+  c.lookAt(0,0,.2);
+  // lookAt() on an Object3D camera points its -Z axis at the target
+  c.updateMatrixWorld();return c.matrixWorld.clone().multiply(CV_FLIP);
+})();
+const palm=()=>{sync();const m=meshes[6];return new THREE.Matrix4().compose(m.position,m.quaternion,new THREE.Vector3(1,1,1));};
+function attachWrist(){
+  const T=palm().multiply(WRIST_TRUE).multiply(CV_FLIP);
+  T.decompose(wrist.cam.position,wrist.cam.quaternion,wrist.cam.scale);wrist.cam.updateMatrixWorld();
+}
+
+function pnp(obj,img,intr){
+  const O=cv.matFromArray(obj.length,1,cv.CV_32FC3,obj.flat()), I=cv.matFromArray(img.length,1,cv.CV_32FC2,img.flat());
+  const K=cv.matFromArray(3,3,cv.CV_64F,[intr.fx,0,intr.cx,0,intr.fy,intr.cy,0,0,1]), D=cv.matFromArray(5,1,cv.CV_64F,[intr.k1,intr.k2,0,0,0]);
+  const r=new cv.Mat(), t=new cv.Mat(), R=new cv.Mat();
+  cv.solvePnP(O,I,K,D,r,t,false,cv.SOLVEPNP_ITERATIVE);cv.Rodrigues(r,R);
+  const a=R.data64F, b=t.data64F;
+  const M=new THREE.Matrix4().set(a[0],a[1],a[2],b[0], a[3],a[4],a[5],b[1], a[6],a[7],a[8],b[2], 0,0,0,1);   // board -> camera
+  [O,I,K,D,r,t,R].forEach(m=>m.delete());
+  return M;
+}
+
+// ---------- cameras: two fixed cameras with lens defects, one wrist camera ----------
+const FIXED=[overhead,side];
+overhead.trueIntr=TRUE_INTR;
+side.trueIntr={fx:F,fy:F,cx:CW/2-11,cy:CH/2+8,k1:.09,k2:0};
+for(const c of FIXED){
+  const {fx,fy,cx,cy,k1}=c.trueIntr, xs=new Float32Array(CW*CH), ys=new Float32Array(CW*CH);
+  c.cam.setViewOffset(CW,CH,-(cx-CW/2),-(cy-CH/2),CW,CH);
+  for(let v=0;v<CH;v++)for(let u=0;u<CW;u++){const [x,y]=undistort((u-cx)/fx,(v-cy)/fy,{k1,k2:0});xs[v*CW+u]=x*fx+cx;ys[v*CW+u]=y*fy+cy;}
+  c.mapX=xs;c.mapY=ys;
+}
+function shoot(c){
+  sync();
+  if(c===wrist)attachWrist();
+  capture(c);
+  if(!c.mapX)return;
+  const src=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), dst=new cv.Mat();
+  const mx=cv.matFromArray(CH,CW,cv.CV_32FC1,c.mapX), my=cv.matFromArray(CH,CW,cv.CV_32FC1,c.mapY);
+  cv.remap(src,dst,mx,my,cv.INTER_LINEAR,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  c.color.putImageData(new ImageData(new Uint8ClampedArray(dst.data),CW,CH),0,0);
+  const d=c.depth.slice();
+  for(let i=0;i<CW*CH;i++){const u=Math.round(c.mapX[i]),v=Math.round(c.mapY[i]);c.depth[i]=u>=0&&v>=0&&u<CW&&v<CH?d[v*CW+u]:0;}
+  src.delete();dst.delete();mx.delete();my.delete();
+}
+function display(c){                                       // show one captured image, name the live view after it
+  cams.forEach(k=>{k.color.canvas.parentElement.hidden=k!==c;k.depthView.canvas.parentElement.hidden=true;});
+  c.color.canvas.nextElementSibling.textContent=`Captured: ${c.name.toLowerCase()} camera`;
+  pipCam=c;pipAt=0;pip.hidden=false;pipLabel();
+}
+
+// ---------- calibration state ----------
+const est={intr:null,extr:null,X:null};
+const perturb=(T,dx,deg,axis)=>{const P=T.clone(), R=new THREE.Matrix4().makeRotationAxis(new THREE.Vector3(...axis).normalize(),deg*D2R);
+  const pos=new THREE.Vector3().setFromMatrixPosition(P);P.premultiply(R);P.setPosition(pos.add(new THREE.Vector3(...dx)));return P;};
+const poseTrue=FIXED.map(camPose);
+const poseGuess=[perturb(poseTrue[0],[.025,.03,.02],3,[1,0,1]),perturb(poseTrue[1],[.035,-.025,.02],5,[0,0,1])];
+const handGuess=perturb(WRIST_TRUE,[.035,-.03,.015],10,[0,1,1]);
+const f2=v=>v.toFixed(1);
+function rows(head,list){table.innerHTML='<tr>'+head.map(h=>`<th>${h}</th>`).join('')+'</tr>'+list.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('');}
+const poseError=(A,B)=>{const a=new THREE.Vector3(),b=new THREE.Vector3(),qa=new THREE.Quaternion(),qb=new THREE.Quaternion(),s=new THREE.Vector3();
+  A.decompose(a,qa,s);B.decompose(b,qb,s);return {mm:1000*a.distanceTo(b),deg:qa.angleTo(qb)/D2R};};
+const parkStep=()=>movePose(PARK,1.5);
+
+// 1. intrinsic: overhead and side. The board is held in front of each camera (offsets in the camera's own axes)
+const VIEWS=[[0,0,.6,0,0],[.18,.06,.62,.35,0],[-.18,.06,.62,-.35,0],[.18,-.06,.62,0,.35],[-.18,-.06,.62,0,-.35],[0,0,.75,.45,.2],
+  [.1,0,.52,0,-.45],[-.1,.04,.7,-.3,-.3],[.2,0,.66,.2,.3],[-.2,0,.66,-.2,-.3]];
+function intrinsicSteps(){
+  const views=[[],[]], found=[null,null];
+  const view=(n,i)=>({title:`${FIXED[n].name} camera, view ${i+1} of ${VIEWS.length}`,
+    text:'The marker board is shown in a new position and tilt. Each detected corner pairs a known board point with a pixel (u,v).',
+    run:done=>{
+      const c=FIXED[n], [x,y,z,rx,ry]=VIEWS[i];
+      show(bigBoard);c.cam.updateMatrixWorld();
+      bigBoard.group.position.set(x,y,-z).applyMatrix4(c.cam.matrixWorld);
+      bigBoard.group.quaternion.copy(c.cam.quaternion).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(rx,ry,0)));
+      display(c);shoot(c);const d=detectMarkers(c,bigBoard);if(d.n>=6)views[n].push(d);
+      info.textContent=`Markers found: ${d.n} of 20. Point pairs: ${views[n].reduce((s,v)=>s+v.obj.length,0)}.`;done();
+    }});
+  const solve=n=>{
+    const op=new cv.MatVector(), ip=new cv.MatVector(), mats=[];
+    for(const v of views[n]){const o=cv.matFromArray(v.obj.length,1,cv.CV_32FC3,v.obj.flat()), i=cv.matFromArray(v.img.length,1,cv.CV_32FC2,v.img.flat());op.push_back(o);ip.push_back(i);mats.push(o,i);}
+    const K=new cv.Mat(), D=new cv.Mat(), r=new cv.MatVector(), t=new cv.MatVector(), a=new cv.Mat(), b=new cv.Mat(), e=new cv.Mat();
+    const rms=cv.calibrateCameraExtended(op,ip,new cv.Size(CW,CH),K,D,r,t,a,b,e,cv.CALIB_FIX_K3|cv.CALIB_ZERO_TANGENT_DIST,new cv.TermCriteria(3,100,1e-9));
+    const k=K.data64F, d=D.data64F;found[n]={fx:k[0],fy:k[4],cx:k[2],cy:k[5],k1:d[0],k2:d[1],rms};
+    [op,ip,K,D,r,t,a,b,e,...mats].forEach(m=>m.delete());
+  };
+  return [
+    {title:'What is unknown',text:'Focal length (fx, fy), image center (cx, cy) and lens distortion (k1) of the overhead and side cameras. The robot starts with wrong values.',
+      run:done=>{show(null);est.intr=null;est.extr=null;display(overhead);shoot(overhead);info.textContent='';done();}},
+    ...[0,1].flatMap(n=>VIEWS.map((_,i)=>view(n,i))),
+    {title:'Solve both cameras',text:'calibrateCamera (Zhang method) minimizes the reprojection error of all corners, once per camera.',
+      run:done=>{
+        show(null);
+        if(views[0].length<4||views[1].length<4){info.textContent='Not enough views.';done();return;}
+        solve(0);solve(1);est.intr=found;
+        const list=['fx','fy','cx','cy','k1'].map(k=>[k,...[0,1].flatMap(n=>[FIXED[n].trueIntr[k],found[n][k]].map(v=>v.toFixed(k==='k1'?3:1)))]);
+        rows(['','Overhead true','Overhead found','Side true','Side found'],list);
+        info.textContent=`Reprojection error (RMS): overhead ${found[0].rms.toFixed(2)} px, side ${found[1].rms.toFixed(2)} px.`;done();
+      }},
+  ];
+}
+// 2. extrinsic: the same floor markers for both fixed cameras, so they share one coordinate system
+function extrinsicSteps(){
+  const d=[null,null];
+  const detect=n=>({title:`Detect the markers: ${FIXED[n].name.toLowerCase()} camera`,text:'Every corner of the floor markers has a measured (X,Y,Z) and now a pixel (u,v).',
+    run:done=>{display(FIXED[n]);shoot(FIXED[n]);d[n]=detectMarkers(FIXED[n],floorMarks);info.textContent=`Markers found: ${d[n].n} of 9.`;done();}});
+  return [
+    {title:'Place markers at known positions',text:'Nine markers on the floor define the coordinate system shared by both cameras.',
+      run:done=>{est.extr=null;show(floorMarks);floorMarks.group.position.z=.003;parkStep();call(()=>{display(overhead);shoot(overhead);info.textContent='Markers placed.';done();},.3);}},
+    detect(0),detect(1),
+    {title:'Solve (PnP) for both',text:'solvePnP finds each camera position and angle, using the intrinsics found in step 1.',
+      run:done=>{
+        if(d[0].obj.length<8||d[1].obj.length<8){info.textContent='Not enough markers.';done();return;}
+        est.extr=[0,1].map(n=>pnp(d[n].obj,d[n].img,est.intr[n]).invert());
+        rows(['Camera','Guess (mm / deg)','Calibrated (mm / deg)'],[0,1].map(n=>{const g=poseError(poseGuess[n],poseTrue[n]), c=poseError(est.extr[n],poseTrue[n]);
+          return [FIXED[n].name,`${f2(g.mm)} / ${f2(g.deg)}`,`${f2(c.mm)} / ${c.deg.toFixed(2)}`];}));
+        info.textContent='';show(null);done();
+      }},
+  ];
+}
+// 3. hand-eye (wrist camera)
+const logR=M=>{const e=M.elements, c=clamp((e[0]+e[5]+e[10]-1)/2,-1,1), a=Math.acos(c), k=a<1e-6?.5:a/(2*Math.sin(a));
+  return [k*(e[6]-e[9]),k*(e[8]-e[2]),k*(e[1]-e[4])];};
+function eigen3(S){                       // Jacobi eigen-decomposition of a symmetric 3x3 matrix
+  const A=S.map(r=>r.slice()), V=[[1,0,0],[0,1,0],[0,0,1]];
+  for(let it=0;it<50;it++){
+    for(const [p,q] of [[0,1],[0,2],[1,2]]){
+      if(Math.abs(A[p][q])<1e-14)continue;
+      const th=.5*Math.atan2(2*A[p][q],A[q][q]-A[p][p]), c=Math.cos(th), s=Math.sin(th);
+      for(let k=0;k<3;k++){const a=A[k][p],b=A[k][q];A[k][p]=c*a-s*b;A[k][q]=s*a+c*b;}
+      for(let k=0;k<3;k++){const a=A[p][k],b=A[q][k];A[p][k]=c*a-s*b;A[q][k]=s*a+c*b;}
+      for(let k=0;k<3;k++){const a=V[k][p],b=V[k][q];V[k][p]=c*a-s*b;V[k][q]=s*a+c*b;}
+    }
+  }
+  return {values:[A[0][0],A[1][1],A[2][2]],V};
+}
+function solveHandEye(samples){          // AX = XB, Park and Martin method
+  const pairs=[];
+  for(let i=0;i<samples.length;i++)for(let j=i+1;j<samples.length;j++){
+    const A=samples[j].G.clone().invert().multiply(samples[i].G), B=samples[j].C.clone().multiply(samples[i].C.clone().invert());
+    const a=logR(A), b=logR(B);if(Math.hypot(...a)<5*D2R)continue;
+    pairs.push({A,B,a,b});
+  }
+  const M=[0,1,2].map(i=>[0,1,2].map(j=>pairs.reduce((s,p)=>s+p.b[i]*p.a[j],0)));
+  const MtM=[0,1,2].map(i=>[0,1,2].map(j=>M[0][i]*M[0][j]+M[1][i]*M[1][j]+M[2][i]*M[2][j]));
+  const {values,V}=eigen3(MtM);
+  const inv=[0,1,2].map(i=>[0,1,2].map(j=>[0,1,2].reduce((s,k)=>s+V[i][k]*V[j][k]/Math.sqrt(values[k]),0)));
+  const R=[0,1,2].map(i=>[0,1,2].map(j=>[0,1,2].reduce((s,k)=>s+inv[i][k]*M[j][k],0)));
+  const RX=new THREE.Matrix3().set(...R.flat());
+  const N=[0,0,0,0,0,0,0,0,0], v=[0,0,0];      // normal equations for translation: (RA - I) t = R tB - tA
+  for(const {A,B} of pairs){
+    const e=A.elements, L=[[e[0]-1,e[4],e[8]],[e[1],e[5]-1,e[9]],[e[2],e[6],e[10]-1]];
+    const rhs=new THREE.Vector3().setFromMatrixPosition(B).applyMatrix3(RX).sub(new THREE.Vector3().setFromMatrixPosition(A)).toArray();
+    for(let i=0;i<3;i++)for(let k=0;k<3;k++){v[i]+=L[k][i]*rhs[k];for(let j=0;j<3;j++)N[3*i+j]+=L[k][i]*L[k][j];}
+  }
+  const t=new THREE.Vector3(...v).applyMatrix3(new THREE.Matrix3().set(...N).invert());
+  const X=new THREE.Matrix4().set(R[0][0],R[0][1],R[0][2],t.x, R[1][0],R[1][1],R[1][2],t.y, R[2][0],R[2][1],R[2][2],t.z, 0,0,0,1);
+  return {X,pairs:pairs.length};
+}
+const HAND_POSES=[[0,0,0,0],[.12,.42,0,.5],[-.12,-.42,0,-.5],[0,.35,.2,1],[0,-.35,-.2,-1],[.15,0,.25,.3],[-.15,0,-.25,-.3],[.08,.4,-.2,-.8],[-.08,-.4,.2,.8],[0,.3,0,1.4],[0,-.3,0,-1.4],[0,.2,-.2,.2]];
+
+function handSteps(){
+  const samples=[];
+  const sample=i=>({title:`Robot pose ${i+1} of ${HAND_POSES.length}`,text:'The arm moves and tilts. We record the gripper pose (joint sensors) and the board pose seen by the wrist camera (PnP).',
+    run:done=>{
+      const [th,tilt,sh,roll]=HAND_POSES[i];show(handBoard);handBoard.group.position.set(.43,0,.001);handBoard.group.rotation.set(0,0,-PI/2);
+      const q=ik({theta:th,r:.43,z:.3,roll,grip:.022});q[3]+=tilt;q[1]+=sh*.5;q[2]-=sh*.5;moveQ(q,1.6);
+      call(()=>{display(wrist);shoot(wrist);const d=detectMarkers(wrist,handBoard);
+        if(d.n>=4)samples.push({G:palm(),C:pnp(d.obj,d.img,IDEAL)});
+        info.textContent=`Markers found: ${d.n}. Samples: ${samples.length}.`;done();},.4);
+    }});
+  return [
+    {title:'What is unknown',text:'The position and angle of the wrist camera relative to the gripper. The robot starts about 5 cm and 10° wrong.',
+      run:done=>{est.X=null;show(null);info.textContent='';parkStep();call(done);}},
+    ...HAND_POSES.map((_,i)=>sample(i)),
+    {title:'Solve AX = XB',text:'The board never moves, so two poses give A·X = X·B. Solved by the Park and Martin method, then least squares.',
+      run:done=>{
+        if(samples.length<4){info.textContent='Not enough samples.';done();return;}
+        est.X=solveHandEye(samples).X;show(null);
+        const g=poseError(handGuess,WRIST_TRUE), c=poseError(est.X,WRIST_TRUE);
+        rows(['','Offset (mm)','Angle (deg)'],[['Starting guess',f2(g.mm),f2(g.deg)],['Calibrated',f2(c.mm),c.deg.toFixed(2)]]);
+        info.textContent='';parkStep();call(done);
+      }},
+  ];
+}
+
+// ---------- the cabinet, using all three cameras ----------
+const PARK10=PARK, OPEN=.022, GOAL={drawer:.13,door:1.4}, HANDLE={drawer:'blue',door:'red'};
+let run=null, first={}, lastResult=null, mode='after';
+const truth=n=>data.qpos[{drawer:7,door:8}[n]];             // only for grading
+const ready=()=>est.intr&&est.extr&&est.X;
+const fixedModel=n=>mode==='after'?{intr:est.intr[n],pose:est.extr[n]}:{intr:{...GUESS_INTR},pose:poseGuess[n]};
+const HUE={blue:h=>h>=100&&h<=130, red:h=>h<=8||h>=170};
+function points(c,m,color){                                  // handle pixels + depth -> robot coordinates, using the given camera values
+  shoot(c);
+  const src=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat();
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const d=hsv.data, out=[], v=new THREE.Vector3();
+  for(let i=0;i<CW*CH;i++){
+    const z=c.depth[i];
+    if(!z||!HUE[color](d[3*i])||d[3*i+1]<110||d[3*i+2]<45)continue;
+    const [x,y]=undistort((i%CW+.5-m.intr.cx)/m.intr.fx,(Math.floor(i/CW)+.5-m.intr.cy)/m.intr.fy,m.intr);
+    v.set(x*z,y*z,z).applyMatrix4(m.pose);
+    if(v.z>-.05&&v.z<.4)out.push([v.x,v.y,v.z]);
+  }
+  src.delete();rgb.delete();hsv.delete();
+  return out;
+}
+function fitBar(pts,ref){
+  if(pts.length<60)return null;
+  const zs=pts.map(p=>p[2]).sort((a,b)=>a-b), ztop=pct(zs,.95), top=pts.filter(p=>p[2]>ztop-.006);
+  const use=top.length>40?top:pts, n=use.length;
+  const mx=use.reduce((s,p)=>s+p[0],0)/n, my=use.reduce((s,p)=>s+p[1],0)/n;
+  let xx=0,yy=0,xy=0;for(const p of use){const a=p[0]-mx,b=p[1]-my;xx+=a*a;yy+=b*b;xy+=a*b;}
+  const along=.5*Math.atan2(2*xy,xx-yy);
+  let phi=along+PI/2;const to=ref??Math.atan2(-my,-mx);phi=to+wrap(phi-to,PI);
+  const co=Math.cos(along),si=Math.sin(along);
+  const u=use.map(p=>p[0]*co+p[1]*si).sort((a,b)=>a-b), w=use.map(p=>-p[0]*si+p[1]*co).sort((a,b)=>a-b);
+  const um=(pct(u,.01)+pct(u,.99))/2, wm=(pct(w,.01)+pct(w,.99))/2;
+  return {x:um*co-wm*si,y:um*si+wm*co,z:ztop-.009,phi,points:n};
+}
+function truePoint(name){
+  const size=[.009,.04,.009];
+  const list=[];for(let i=0;i<model.ngeom;i++)if(size.every((v,k)=>Math.abs(model.geom_size[3*i+k]-v)<1e-6))list.push(i);
+  return Array.from(data.geom_xpos.slice(3*list[name==='drawer'?0:1],3*list[name==='drawer'?0:1]+3));
+}
+const errorMm=(name,h)=>{if(!h)return 'not seen';const t=truePoint(name);return f2(1000*Math.hypot(h.x-t[0],h.y-t[1],h.z-t[2]));};
+function fixedLook(name){                                    // overhead and side, each alone and merged
+  sync();
+  const ref=first[name]?.lastPhi, color=HANDLE[name];
+  const sets=FIXED.map((c,n)=>points(c,fixedModel(n),color));
+  const both=fitBar(sets[0].concat(sets[1]),ref);
+  if(both&&first[name])first[name].lastPhi=both.phi;
+  return {alone:sets.map(s=>fitBar(s,ref)),both};
+}
+const DOOR_R=.15, DOOR_A=.075;                              // door dimensions are given to the robot
+function along(name,h,s){
+  const c=Math.cos(h.phi), sn=Math.sin(h.phi);
+  if(name==='drawer')return {x:h.x+s*c,y:h.y+s*sn,z:h.z,phi:h.phi};
+  const hx=h.x-DOOR_A*c+DOOR_R*sn, hy=h.y-DOOR_A*sn-DOOR_R*c;          // hinge position
+  const co=Math.cos(-s), si=Math.sin(-s), dx=h.x-hx, dy=h.y-hy;
+  return {x:hx+co*dx-si*dy,y:hy+si*dx+co*dy,z:h.z,phi:h.phi-s};
+}
+function pose(p,grip){
+  const theta=Math.atan2(p.y,p.x), raw=theta+PI/2-p.phi;
+  run.roll=run.roll===null?wrap(raw,PI):run.roll+wrap(raw-run.roll,PI);
+  return {theta,r:Math.hypot(p.x,p.y),z:p.z,roll:run.roll,grip};
+}
+const command=p=>{const q=ik(p);if(q)q.forEach((v,i)=>{data.ctrl[i]=v;});else run.unreachable=true;};
+
+const ease=u=>u*u*(3-2*u);
+function joint(from,to,T){let t=0;return dt=>{t+=dt;const e=ease(Math.min(1,t/T)),p={};for(const k in to)p[k]=from[k]+(to[k]-from[k])*e;command(p);return t>T+.4;};}
+function line(a,b,T,grip){let t=0;return dt=>{t+=dt;const e=ease(Math.min(1,t/T));command(pose({x:a.x+(b.x-a.x)*e,y:a.y+(b.y-a.y)*e,z:a.z+(b.z-a.z)*e,phi:a.phi},grip));return t>T+.3;};}
+function fingers(p,to,T){let t=0;return dt=>{t+=dt;const q=pose(p,0);q.grip=clamp(data.ctrl[5]+clamp(to-data.ctrl[5],-.06*dt,.06*dt),0,.04);command(q);return t>T;};}
+function follow(name,h,s,T){let t=0;return dt=>{t+=dt;command(pose(along(name,h,s*ease(Math.min(1,t/T))),0));
+  if(t>.5&&data.qpos[5]<.004){run.slipped=true;return true;}return t>T+.5;};}
+
+
+function measured(name,h){const f=first[name];
+  return name==='drawer'?(h.x-f.x)*Math.cos(f.phi)+(h.y-f.y)*Math.sin(f.phi):-(h.phi-f.phi);}
+function showErrors(){rows(['Camera used','Handle position error (mm)'],run.errors);}
+function say10(title,text){$('title').textContent=title;$('text').textContent=text||'';}
+
+function plan(){
+  const name=run.name;
+  display(overhead);const look=fixedLook(name), h=look.both;
+  run.errors=[['Overhead alone',errorMm(name,look.alone[0])],['Side alone',errorMm(name,look.alone[1])],['Overhead + Side',errorMm(name,h)]];showErrors();
+  if(!h){finish('the fixed cameras do not see the handle');return;}
+  if(!first[name])first[name]={...h,lastPhi:h.phi};
+  run.left=GOAL[name]-measured(name,h);run.rough=h;
+  const above={...h,z:h.z+.1};
+  run.steps=[['approach',joint({...PARK10},pose(above,OPEN),2.2)],['wrist',dt=>{run.wait+=dt;return run.wait>.5;}]];
+  run.wait=0;say10('Overhead + side found the handle','The arm moves above it so that the wrist camera can look closer.');
+}
+function wristLook(){
+  display(wrist);
+  const m={intr:IDEAL,pose:palm().multiply(mode==='after'?est.X:handGuess)};
+  const w=fitBar(points(wrist,m,HANDLE[run.name]),run.rough.phi);
+  run.errors.push(['Wrist, close up',errorMm(run.name,w)]);showErrors();
+  const close=w&&Math.hypot(w.x-run.rough.x,w.y-run.rough.y)<.08;
+  run.used=close?'wrist':'overhead + side';
+  return close?w:run.rough;
+}
+function graspSteps(){
+  const name=run.name, h=wristLook();run.handle=h;
+  const above={...h,z:h.z+.1}, from={...run.rough,z:run.rough.z+.1};
+  run.steps=[
+    ['shift',line(from,above,.8,OPEN)],['down',line(above,h,1.4,OPEN)],['close',fingers(h,0,1)],
+    ['pull',follow(name,h,run.left,name==='drawer'?3:4.5)],['open',null],['up',null],['back',null]];
+  say10(`Grasp using the ${run.used} estimate`,'Lower around the bar, close, then pull.');
+}
+const currentR=()=>L1*Math.sin(data.qpos[1])+L2*Math.sin(data.qpos[1]+data.qpos[2]);
+const currentZ=()=>H+L1*Math.cos(data.qpos[1])+L2*Math.cos(data.qpos[1]+data.qpos[2])-TOOL;
+function lost(){
+  run.slipped=false;
+  const limit=mode==='after'?2:0;
+  const back=['back',joint({theta:data.qpos[0],r:currentR(),z:currentZ(),roll:run.roll,grip:OPEN},{...PARK10},2)];
+  if(run.retries>=limit){run.failed='grip missed';run.steps=[back];}
+  else{run.retries++;run.steps=[back,['retry',()=>true]];}
+}
+function nextStep(){
+  const done=run.steps.shift()[0];
+  if(run.slipped){lost();say10('Grip missed','Lifting and parking.');return;}
+  if(done==='wrist'){graspSteps();return;}
+  if(!run.steps.length){check();return;}
+  const id=run.steps[0][0];
+  if(id==='retry'){run.steps=[];plan();return;}
+  if(id==='wrist')return;
+  if(id==='pull'&&data.qpos[5]<.004){lost();say10('Grip missed','The fingers closed on nothing.');return;}
+  const end=along(run.name,run.handle,run.left), up={...end,z:run.handle.z+.1};
+  if(id==='open')run.steps[0][1]=fingers(end,OPEN,.6);
+  if(id==='up')run.steps[0][1]=line(end,up,1.2,OPEN);
+  if(id==='back'&&!run.steps[0][1])run.steps[0][1]=joint(pose(up,OPEN),{...PARK10},2.2);
+  if(id==='pull')say10('Pulling',run.name==='drawer'?'Straight out.':'Along the arc around the hinge, turning the wrist.');
+}
+function check(){
+  const name=run.name;display(overhead);
+  const h=first[name]?fixedLook(name).both:null, t=truth(name), ok=!run.failed&&t>.9*GOAL[name];
+  const fmt=v=>name==='drawer'?`${(100*v).toFixed(1)} cm`:`${(v*180/PI).toFixed(0)} deg`;
+  const m=h?measured(name,h):null;
+  lastResult={name,mode,ok,actual:t,measured:m,retries:run.retries,used:run.used,errors:run.errors};
+  say10(`${ok?'Opened':'Failed'} (${mode==='after'?'after':'before'} calibration)`,`Camera measures ${m===null?'nothing':fmt(m)}; simulator ${fmt(t)}; goal ${fmt(GOAL[name])}.`);
+  info.textContent=`Grasp used: ${run.used||'none'}. Retries: ${run.retries}.`;run=null;buttons();
+}
+function finish(reason){lastResult={name:run.name,mode,ok:false,reason,errors:run.errors};say10('Failed: '+reason,'Press Reset.');run=null;buttons();}
+function startCabinet(name){
+  if(run||running||!idle())return false;
+  if(mode==='after'&&!ready()){say10('Calibrate first','Run Intrinsic, Extrinsic and Hand-eye, or switch to "Values: before calibration".');return false;}
+  if(truth(name)>.01){say10('Press Reset first','The cabinet is not closed.');return false;}
+  lesson=null;steps=[];for(const k in LESSONS)$(k).classList.remove('on');show(null);info.textContent='';
+  run={name,roll:null,retries:0,slipped:false,steps:[],errors:[]};first={};plan();buttons();return true;
+}
+
+// ---------- live view: small strip below the 3D view (no overlap), tap to enlarge ----------
+const PW=CW/2, PH=CH/2;
+const pip=document.createElement('div');pip.id='pip';pip.hidden=true;
+pip.innerHTML=`<canvas width="${PW}" height="${PH}" aria-label="Live robot camera, tap to change size" role="button" tabindex="0"></canvas><div></div>`;
+const pipStyle=document.createElement('style');
+pipStyle.textContent='#pip{display:flex;gap:10px;align-items:center;padding:6px 10px 0;cursor:pointer;-webkit-tap-highlight-color:transparent}#pip[hidden]{display:none}#pip canvas{width:28%;max-width:220px;height:auto;flex:none;border-radius:6px;background:#000}#pip div{font-size:12px;color:#aab2bd}#pip.big{flex-direction:column;gap:4px}#pip.big canvas{width:70%;max-width:460px}';
+document.head.append(pipStyle);$('view').after(pip);
+const pipCtx=pip.querySelector('canvas').getContext('2d',{willReadFrequently:true});
+let pipCam=null, pipAt=0;
+function pipLabel(){
+  pip.lastChild.textContent=`Live: ${pipCam.name.toLowerCase()} camera. Tap to ${pip.classList.contains('big')?'shrink':'enlarge'}.`;
+}
+pip.onclick=()=>{pip.classList.toggle('big');pipLabel();};
+pip.firstChild.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pip.click();}};
+function live(now){
+  if(!pipCam||now-pipAt<200)return;                  // at most 5 images per second
+  pipAt=now;
+  if(pipCam===wrist)attachWrist();
+  pipCam.cam.updateMatrixWorld();
+  sensor.render(scene,pipCam.cam);pipCtx.drawImage(sensor.domElement,0,0,PW,PH);
+  if(!pipCam.mapX)return;                            // fixed cameras have lens distortion
+  if(!pipCam.small){
+    const xs=new Float32Array(PW*PH), ys=new Float32Array(PW*PH);
+    for(let v=0;v<PH;v++)for(let u=0;u<PW;u++){const i=2*v*CW+2*u;xs[v*PW+u]=pipCam.mapX[i]/2;ys[v*PW+u]=pipCam.mapY[i]/2;}
+    pipCam.small=[cv.matFromArray(PH,PW,cv.CV_32FC1,xs),cv.matFromArray(PH,PW,cv.CV_32FC1,ys)];
+  }
+  const src=cv.matFromImageData(pipCtx.getImageData(0,0,PW,PH)), dst=new cv.Mat();
+  cv.remap(src,dst,pipCam.small[0],pipCam.small[1],cv.INTER_LINEAR,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  pipCtx.putImageData(new ImageData(new Uint8ClampedArray(dst.data),PW,PH),0,0);
+  src.delete();dst.delete();
+}
+
+
+const LESSONS={intr:[intrinsicSteps,'Intrinsic'],extr:[extrinsicSteps,'Extrinsic'],hand:[handSteps,'Hand-eye']};
+let steps=[], at=0, running=false, auto=false, lesson=null;
+function buttons(){
+  const busy=!!run||running;
+  $('next').disabled=busy||at>=steps.length;$('autoBtn').disabled=!!run||!steps.length||at>=steps.length;$('autoBtn').textContent=auto?'Pause':'Auto';
+  $('intr').disabled=busy;$('extr').disabled=busy||!est.intr;$('hand').disabled=busy;
+  for(const id of['drawer','door','mode','reset'])$(id).disabled=busy;
+  $('mode').textContent=`Values: ${mode} calibration (tap to switch)`;
+  const s=k=>k?'done':'not done';
+  $('state').textContent=`Intrinsic ${s(est.intr)} · Extrinsic ${s(est.extr)} · Hand-eye ${s(est.X)}`;
+}
+function choose(key){
+  if(run||running||!idle()||(key==='extr'&&!est.intr))return;
+  lesson=key;steps=LESSONS[key][0]();at=0;auto=false;
+  for(const k in LESSONS)$(k).classList.toggle('on',k===key);
+  table.innerHTML='';say10(`${LESSONS[key][1]} calibration: ${steps.length} steps`,'Press Next to go step by step, or Auto.');info.textContent='';buttons();
+}
+function next(){
+  if(run||running||at>=steps.length)return;
+  const s=steps[at];running=true;buttons();
+  say10(`${LESSONS[lesson][1]} ${at+1}/${steps.length}: ${s.title}`,s.text);info.textContent='Working…';
+  s.run(()=>{running=false;at++;if(at>=steps.length)auto=false;buttons();if(auto)setTimeout(next,900);});
+}
+function resetCabinet(random=true){
+  const r=a=>random?(Math.random()*2-1)*a:0;
+  cabinet={x:r(.012),y:r(.015),yaw:r(.07)};
+  load();run=null;first={};queue=[];step=null;show(null);
+  cur=ik(PARK10).slice();cur.forEach((v,i)=>{data.ctrl[i]=v;data.qpos[i]=v;});mj.mj_forward(model,data);sync();
+}
+for(const k in LESSONS)$(k).onclick=()=>choose(k);
+$('next').onclick=next;
+$('autoBtn').onclick=()=>{auto=!auto;buttons();if(auto&&!running)next();};
+$('drawer').onclick=()=>startCabinet('drawer');$('door').onclick=()=>startCabinet('door');
+$('mode').onclick=()=>{mode=mode==='after'?'before':'after';buttons();};
+$('reset').onclick=()=>{resetCabinet();table.innerHTML='';info.textContent='';say10('Cabinet closed and moved a little','Calibration results are kept.');buttons();};
+
+objects=[];resetCabinet(false);selRing.visible=false;goalRing.visible=false;
+cams.forEach(c=>{c.color.canvas.parentElement.hidden=true;c.depthView.canvas.parentElement.hidden=true;});
+say10('1. Intrinsic, 2. Extrinsic, 3. Hand-eye, 4. Open','To compare, switch the values to "before calibration".');buttons();
+yaw=-2.15;pitch=.72;dist=1.45;look.set(.4,.03,.1);
+
+function cabinetController(dt){if(run&&run.steps.length&&run.steps[0][1](dt))nextStep();}
+function tick(sec){const dt=model.opt.timestep;for(let n=Math.round(sec/dt);n>0;n--){if(run)cabinetController(dt);else controller(dt);mj.mj_step(model,data);}}
+const el=renderer.domElement, down=new Map();
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);down.set(e.pointerId,[e.clientX,e.clientY]);};
+el.onpointermove=e=>{
+  const old=down.get(e.pointerId);if(!old)return;const now=[e.clientX,e.clientY];
+  if(down.size===1){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.1,1.5);}
+  else{const o=[...down].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,4);}
+  down.set(e.pointerId,now);
+};
+el.onpointerup=el.onpointercancel=e=>down.delete(e.pointerId);
+function resize(){const w=$('view').clientWidth,h=$('view').clientHeight;if(w&&h){renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}}
+new ResizeObserver(resize).observe($('view'));resize();
+let last;
+function frame(now){const dt=Math.min(.05,(now-(last??now))/1000);last=now;tick(dt);sync();live(now);placeCamera();renderer.render(scene,camera);requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+window.sim={choose,next,advance:tick,running:()=>running,busy:()=>!!run,
+  lesson:async key=>{choose(key);while(at<steps.length){next();for(let i=0;i<200&&running;i++)tick(.2);if(running)throw new Error('step stuck');}return $('title').textContent+' | '+table.innerText+' | '+info.textContent;},
+  open:(name,m)=>{mode=m;if(!startCabinet(name))return null;for(let i=0;i<400&&run;i++)tick(.2);return lastResult;},
+  reset:r=>{resetCabinet(r);buttons();}};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));console.error(err);});
+</script><script src="toolbar.js" data-goal="Calibrate the cameras, then open the cabinet." data-controls="Run Intrinsic, Extrinsic and Hand-eye with Auto. Then Open drawer or Open door. The Values button switches between values before and after calibration. Reset moves the cabinet."></script>
+</body></html>

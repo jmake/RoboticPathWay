@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unit tests</title><link rel="stylesheet" href="../course.css"></head><body><main>
+<p><a href="../index.html">← Contents</a></p><h1>Unit tests</h1><p id="sum">Running…</p><ul id="list"></ul></main>
+<script src="tests.js"></script><script>
+(async()=>{const sum=document.getElementById('sum');try{
+  const tests=await suite(async f=>{const r=await fetch('../'+f);if(!r.ok)throw new Error(f+' '+r.status);return r.text();});let pass=0;
+  for(const t of tests){const li=document.createElement('li');try{t.run();pass++;li.textContent='✓ '+t.name;}catch(e){li.textContent='✗ '+t.name+': '+e.message;}document.getElementById('list').append(li);}
+  sum.textContent=`${pass} of ${tests.length} passed`;
+}catch(e){sum.textContent='Could not run: '+e.message+'. Open this page through a web server.';}})();
+</script></body></html>

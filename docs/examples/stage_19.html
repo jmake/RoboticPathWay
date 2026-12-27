@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Stage 19 - 3D vision and orders</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#stage{flex:1;min-height:0;position:relative}
+#slot0{position:absolute;inset:0;background:#000}
+.panel{position:absolute;inset:0;overflow-y:auto;background:#15181d;padding:8px 10px 14px;z-index:2}
+body.nc .panel{display:none}
+#thumbs{flex:none;display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;padding:4px}
+.slot{position:relative;aspect-ratio:16/9;background:#000;border-radius:6px;overflow:hidden;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.vw{position:absolute;inset:0}
+.vw canvas{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:contain}
+#v3d canvas{touch-action:none;object-fit:fill}
+.slot canvas{pointer-events:none}
+.tag{position:absolute;left:6px;bottom:4px;font-size:11px;font-weight:700;background:#0009;padding:1px 6px;border-radius:4px;pointer-events:none;z-index:1}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button.on{background:#2f7de1}button:disabled{opacity:.45}
+#ctl{aspect-ratio:16/9;width:100%;font-weight:700}
+.row{display:flex;gap:6px;margin-top:6px}
+#title{font-weight:700;margin:10px 0 2px}#text,.s{color:#aab2bd;font-size:13px;margin:2px 0}
+table{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px}td,th{border:1px solid #3a424e;padding:3px 6px;text-align:right}td:first-child,th:first-child{text-align:left}
+#about{margin-top:10px;font-size:13px}#about summary{cursor:pointer;font-weight:700;padding:6px 0}#about p{margin:4px 0}
+@media (orientation:landscape){body{flex-direction:row}#thumbs{grid-template-columns:1fr 1fr;grid-auto-rows:minmax(0,1fr);width:34%;height:100%}.slot,#ctl{aspect-ratio:auto;min-height:0}}
+select{flex:1;min-width:0;padding:10px 4px;font:inherit;border:0;border-radius:8px;background:#262c35;color:#fff}#orderlist{margin-top:6px}#orderlist td{text-align:left}#orderlist td+td{text-align:right}
+#beltbox{flex:1;display:flex;align-items:center;gap:10px;padding:4px 12px;border-radius:8px;background:#262c35}#beltlabel{white-space:nowrap;min-width:92px}#belt{flex:1;height:32px}
+</style></head><body class="nc">
+<div id="stage">
+<div id="slot0"><div class="vw" id="v3d"><span class="tag">3D</span></div></div>
+<div class="panel">
+<div class="row"><select id="on" aria-label="Quantity"><option>1</option><option>2</option><option>3</option></select><select id="oc" aria-label="Color"><option>red</option><option>blue</option><option>green</option></select><select id="os" aria-label="Shape"><option>circle</option><option>square</option><option>triangle</option></select></div>
+<div class="row"><button id="add">Add to order</button><button id="clear">Clear order</button></div>
+<table id="orderlist"></table>
+<p id="title">Loading…</p><p id="text"></p>
+<div class="row"><button id="run" disabled>Start</button><button id="speed" disabled>Speed 1x</button></div>
+<div class="row"><label id="beltbox"><span id="beltlabel">Belt 8 cm/s</span><input id="belt" type="range" min="5" max="16" step="1" value="8" aria-label="Belt speed in cm/s" disabled></label></div>
+<div class="row"><button id="method">Height from: depth camera</button></div>
+<div class="row"><button id="cal" disabled>Calibrate camera</button><button id="scratch" disabled>Start from scratch</button></div>
+<table id="compare"></table><table id="stats"></table><table id="caltable"></table>
+<details id="about"><summary>What this app does</summary>
+<p><b>Goal:</b> you write an order. A delta robot picks only those pieces from the moving belt and puts them in the tray.</p>
+<p><b>Pieces:</b> three shapes, three colors and three heights (12, 20 and 30 mm).</p>
+<p><b>Depth camera:</b> gives a distance for each pixel. It is simulated with noise, a small error per picture and missing pixels. It does not copy a specific commercial sensor.</p>
+<p><b>Stereo:</b> two ordinary cameras 8 cm apart. The software tries different heights and keeps the one where both images agree.</p>
+<p><b>Using the height:</b> it sets how low the cup goes, and it removes the visible side walls from the outline before the shape is decided.</p>
+<p><b>Comparison:</b> both methods measure every piece. Only the selected one drives the robot. The error is against the simulation's true height.</p>
+<p><b>Feeder:</b> about half of the pieces are chosen to match the order, so you do not wait long.</p>
+<p><b>Task planning:</b> among the pieces that the order still needs, the robot takes the one that is furthest along and still reachable.</p>
+<p><b>Physics, camera effects and calibration:</b> as in stage 18. Calibration now covers both cameras and the belt height.</p>
+<p><b>Opening demo:</b> stored calibration, random orders, runs until you tap Controls.</p>
+<p><b>Hand-coded:</b> shape, color, height and planning rules. Nothing is learned here.</p>
+<p><b>Still simplified:</b> bright pieces on a dark belt; suction is a force limit; noise values were chosen by hand.</p>
+</details>
+</div>
+</div>
+<div id="thumbs"><div class="slot" id="slot1"></div><div class="slot" id="slot2"></div><div class="slot" id="slot3"></div><div class="slot" id="slot4"></div><div class="slot" id="slot5"></div><button id="ctl" disabled>Controls</button></div>
+<script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script type="module">
+const $=id=>document.getElementById(id);
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+const say=(t,x='')=>{$('title').textContent=t;$('text').textContent=x;};
+const DEMO={"fx": 484.369779349632, "fy": 484.1909271590864, "cx": 326.9321752846347, "cy": 173.27606412017124, "k1": 0.13595589617670548, "pose": [0.9996187169214591, -0.02056625121240643, 0.01842417138883406, 0, -0.021097802736962056, -0.9993527597747105, 0.029136647891315128, 0, 0.017813014903973346, -0.029514248114062346, -0.9994056261890328, 0, -0.3680883082449866, 0.012429690149081673, 0.574606911693059, 1.0000000000000002], "right": {"fx": 485.3080935163534, "fy": 485.40263812294944, "cx": 332.96735396357593, "cy": 172.89500894936714, "k1": 0.09478567457576072, "pose": [0.9992719609941556, -0.019872316251382006, -0.03256745334991489, 0, -0.018752501631868746, -0.9992343809425929, 0.03433650571651028, 0, -0.033224864987544865, -0.03370078617893418, -0.9988795549802194, 0, -0.28674813512867, 0.012831744879089897, 0.5729448095815319, 1]}, "beltZ": 0.04940000000000003, "sbias": 7.273235495486307e-07};
+
+// ================= delta geometry and inverse kinematics =================
+const SB=.12, RP=.045, LU=.2, LL=.42, HB=.62, TOOL=.07;
+const ROD_S=.02, TORQUE=6, PLAY=.25*PI/180;          // half rod spacing (m), motor torque limit (Nm), gear play (rad)
+const ARMS=[0,1,2].map(i=>{const f=PI/2+i*2*PI/3;return {u:[Math.cos(f),Math.sin(f),0],v:[-Math.sin(f),Math.cos(f),0],S:[SB*Math.cos(f),SB*Math.sin(f),HB]};});
+function ik(x,y,z){                                  // platform position -> three motor angles (positive = arm down)
+  const out=[];
+  for(const {u,v,S} of ARMS){
+    const d=[x+RP*u[0]-S[0], y+RP*u[1]-S[1], z-S[2]];
+    const a=d[0]*u[0]+d[1]*u[1], b=d[0]*v[0]+d[1]*v[1], c=d[2];
+    const K=(a*a+b*b+c*c+LU*LU-LL*LL)/(2*LU), M=Math.hypot(a,c);
+    if(Math.abs(K)>M)return null;
+    out.push(-Math.atan2(c,a)-Math.acos(K/M));
+  }
+  return out;
+}
+const elbow=(i,th)=>{const {u,S}=ARMS[i];return [S[0]+LU*Math.cos(th)*u[0], S[1]+LU*Math.cos(th)*u[1], S[2]-LU*Math.sin(th)];};
+
+// ================= the scene sizes =================
+const BELT={top:.05,half:.09,from:-.66,to:.36}, PIECE_H=.016, PIECE_TOP=BELT.top+PIECE_H;
+const SHAPES=['circle','square','triangle'];
+const BINS={circle:[-.07,.165],square:[.08,.165],triangle:[0,-.165]};
+const HOME=[0,0,.2], PICK_Z=PIECE_TOP+TOOL, HOVER_Z=PICK_Z+.05, PLACE_Z=.035+TOOL;
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+say('Loading OpenCV.js (about 10 MB)…');
+let cv=window.cv;
+if(!cv)throw new Error('OpenCV.js did not load');
+if(!cv.Mat)cv=await new Promise(res=>cv.then(m=>{delete m.then;res(m);}));
+
+// ================= MuJoCo model: a real parallelogram delta, a moving belt and loose pieces =================
+const NP=15, PNOM=.008, CUPR=.011;                   // pieces per run, nominal half height, suction cup radius
+const INR={circle:.022,square:.0184,triangle:.0148};  // flat radius available to the cup
+const HALVES=[.006,.01,.015];                         // pieces are 12, 20 or 30 mm tall
+const TRAY={c:[0,.175],hx:.1,hy:.065};
+const SLOTXY=[-.062,0,.062].flatMap(x=>[[x,.146],[x,.204]]);
+const f4=a=>a.map(v=>v.toFixed(6)).join(' ');
+const home=ik(...HOME);
+const triVerts=h=>[0,1,2].flatMap(i=>{const a=2*PI*i/3,R=.022*1.35,x=R*Math.cos(a),y=R*Math.sin(a);return [[x,y,-h],[x,y,h]];}).map(f4).join('  ');
+const pieceInfo=Array.from({length:NP},(_,i)=>({shape:SHAPES[i%3],half:HALVES[Math.floor(i/3)%3],mass:.03+.17*((i*4)%NP)/(NP-1)}));
+function buildXML(){
+  const stat='contype="1" conaffinity="0"';
+  let x=`<mujoco><option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="5"><flag multiccd="enable"/></option><compiler angle="radian"/><asset>`;
+  pieceInfo.forEach((p,i)=>{if(p.shape==='triangle')x+=`<mesh name="tri${i}" vertex="${triVerts(p.half)}"/>`;});
+  x+=`</asset><default><geom contype="0" conaffinity="0"/></default><worldbody>
+  <geom type="box" size="0.8 0.6 0.05" pos="-0.1 0 -0.05" ${stat}/>`;
+  {const [bx,by]=TRAY.c, {hx,hy}=TRAY;x+=`<geom type="box" size="${hx} ${hy} 0.028" pos="${bx} ${by} -0.022" ${stat}/>`;
+    for(const [dx,dy,w,h] of [[0,hy+.002,hx+.005,.0025],[0,-hy-.002,hx+.005,.0025],[hx+.002,0,.0025,hy],[-hx-.002,0,.0025,hy]])x+=`<geom type="box" size="${w} ${h} 0.022" pos="${bx+dx} ${by+dy} 0.022" ${stat}/>`;}
+  ARMS.forEach(({u,v,S},i)=>{
+    const E=elbow(i,home[i]), P=[HOME[0]+RP*u[0],HOME[1]+RP*u[1],HOME[2]], rel=[E[0]-S[0],E[1]-S[1],E[2]-S[2]], rodv=[P[0]-E[0],P[1]-E[1],P[2]-E[2]];
+    x+=`<body name="up${i}" pos="${f4(S)}"><joint name="m${i}" type="hinge" axis="${f4(v)}" ref="${home[i].toFixed(6)}" damping="0.08" frictionloss="0.05" armature="0.012"/>
+    <geom type="capsule" size="0.012" fromto="0 0 0 ${f4(rel)}" mass="0.12"/>`;
+    for(const s of [ROD_S,-ROD_S])x+=`<body name="rod${i}${s>0?'a':'b'}" pos="${f4(rel.map((c,k)=>c+s*v[k]))}"><joint type="ball" damping="0.001" armature="0.0003"/>
+      <geom type="capsule" size="0.0055" fromto="0 0 0 ${f4(rodv)}" mass="0.022" ${stat}/></body>`;
+    x+=`</body>`;
+  });
+  x+=`<body name="plat" pos="${f4(HOME)}"><freejoint/><geom type="cylinder" size="${RP} 0.008" mass="0.15" ${stat}/>
+   <body name="wrist"><joint name="w" type="hinge" axis="0 0 1" damping="0.01" armature="0.001"/><geom type="cylinder" size="0.012 0.02" pos="0 0 -0.03" mass="0.05"/>
+   <body name="cup" pos="0 0 ${-TOOL+.004}"><joint type="slide" axis="0 0 1" stiffness="250" damping="2" range="-0.004 0.008" armature="0.002"/><geom type="cylinder" size="${CUPR} 0.004" mass="0.01" ${stat}/></body></body></body>
+  <body name="belt" pos="-0.15 0 ${BELT.top/2}"><joint type="slide" axis="1 0 0" armature="2000"/><geom type="box" size="0.51 ${BELT.half} ${BELT.top/2}" mass="1" friction="1 0.005 0.0001" ${stat}/></body>`;
+  pieceInfo.forEach((p,i)=>{
+    const g=p.shape==='circle'?`type="cylinder" size="0.022 ${p.half}"`:p.shape==='square'?`type="box" size="0.0184 0.0184 ${p.half}"`:`type="mesh" mesh="tri${i}"`;
+    x+=`<body name="pc${i}" pos="${3+.1*i} 3 1"><freejoint/><geom ${g} mass="${p.mass.toFixed(3)}" contype="2" conaffinity="3" friction="0.8 0.005 0.0001"/></body>`;
+  });
+  x+=`</worldbody><equality>`;
+  ARMS.forEach(({u,v},i)=>{const E=elbow(i,home[i]), P=[HOME[0]+RP*u[0],HOME[1]+RP*u[1],HOME[2]], a=f4([P[0]-E[0],P[1]-E[1],P[2]-E[2]]);
+    for(const s of ['a','b'])x+=`<connect body1="rod${i}${s}" body2="plat" anchor="${a}" solref="0.004 1" solimp="0.99 0.999 0.0001"/>`;});
+  x+=`</equality><actuator>${[0,1,2].map(i=>`<position joint="m${i}" kp="900" kv="28" forcerange="-${TORQUE} ${TORQUE}"/>`).join('')}<position joint="w" kp="2" kv="0.06" forcerange="-0.3 0.3"/></actuator></mujoco>`;
+  return x;
+}
+mj.FS.writeFile('/delta.xml',buildXML());
+const model=mj.MjModel.loadFromXML('/delta.xml'), data=new mj.MjData(model);
+const DT=model.opt.timestep;
+const Q={plat:27,wrist:34,belt:36,piece:i=>37+7*i}, V={belt:29,piece:i=>30+6*i}, B={plat:10,cup:12,piece:i=>14+i};
+for(let i=0;i<3;i++)data.ctrl[i]=home[i];
+mj.mj_forward(model,data);
+const platform=()=>[data.qpos[Q.plat],data.qpos[Q.plat+1],data.qpos[Q.plat+2]];
+const bodyPos=b=>[data.xpos[3*b],data.xpos[3*b+1],data.xpos[3*b+2]];
+const tool=()=>{const c=bodyPos(B.cup);return [c[0],c[1],c[2]-.004];};
+const wristAngle=()=>data.qpos[Q.wrist];
+const play=home.slice();                             // gear play: the motor shaft lags inside a small gap
+function command(p,w,lead){
+  const q=ik(p[0]+lead[0]*.03,p[1]+lead[1]*.03,p[2]+lead[2]*.03);
+  if(q)for(let i=0;i<3;i++){play[i]=clamp(play[i],q[i]-PLAY/2,q[i]+PLAY/2);data.ctrl[i]=play[i];}
+  data.ctrl[3]=w;
+}
+// ================= three.js scene =================
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20242b);
+const mat=(c,o={})=>new THREE.MeshStandardMaterial({color:c,roughness:.7,...o});
+const add=(geo,m,p=[0,0,0],parent=scene)=>{const o=new THREE.Mesh(geo,m);o.position.set(...p);o.castShadow=o.receiveShadow=true;parent.add(o);return o;};
+const box=(x,y,z,m,p,parent)=>add(new THREE.BoxGeometry(x,y,z),m,p,parent);
+const hemi=new THREE.HemisphereLight(0xffffff,0x555a66,1.6);scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xffffff,1.1);sun.position.set(.4,-.5,1.2);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-.8,right:.8,top:.8,bottom:-.8});sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+box(1.6,1.2,.02,mat(0xb9bcc2),[-.1,0,-.01]);
+box(BELT.to-BELT.from,2*BELT.half,BELT.top,mat(0x3b3e44),[(BELT.to+BELT.from)/2,0,BELT.top/2]);
+const stripes=Array.from({length:17},()=>box(.006,2*BELT.half,.001,mat(0x555a62),[0,0,BELT.top+.0003]));
+function moveStripes(off){stripes.forEach((s,i)=>s.position.x=BELT.from+((i*.06+off)%1.02));}
+moveStripes(0);
+const shapeGeo=(k,r,h)=>{
+  if(k==='circle'){const g=new THREE.CylinderGeometry(r,r,h,40);g.rotateX(PI/2);return g;}
+  const s=new THREE.Shape(), n=k==='square'?4:3, R=r*(k==='square'?1.18:1.35);
+  for(let i=0;i<n;i++){const a=2*PI*i/n+(k==='square'?PI/4:0), p=[R*Math.cos(a),R*Math.sin(a)];i?s.lineTo(...p):s.moveTo(...p);}
+  const g=new THREE.ExtrudeGeometry(s,{depth:h,bevelEnabled:false});g.translate(0,0,-h/2);return g;
+};
+{const [x,y]=TRAY.c;box(2*TRAY.hx,2*TRAY.hy,.006,mat(0xe8e8e8),[x,y,.003]);
+  for(const [dx,dy,w,h] of [[0,TRAY.hy+.002,2*TRAY.hx+.01,.005],[0,-TRAY.hy-.002,2*TRAY.hx+.01,.005],[TRAY.hx+.002,0,.005,2*TRAY.hy],[-TRAY.hx-.002,0,.005,2*TRAY.hy]])box(w,h,.03,mat(0x8a8f98),[x+dx,y+dy,.015]);}
+for(const a of ARMS){const p=[a.u[0]*.36,a.u[1]*.36];add(new THREE.CylinderGeometry(.012,.012,HB+.03,16).rotateX(PI/2),mat(0x777d88),[p[0],p[1],(HB+.03)/2]);
+  const bar=box(.36-SB,.016,.016,mat(0x777d88),[a.u[0]*(.36+SB)/2,a.u[1]*(.36+SB)/2,HB+.02]);bar.rotation.z=Math.atan2(a.u[1],a.u[0]);}
+add(new THREE.CylinderGeometry(SB+.02,SB+.02,.03,48).rotateX(PI/2),mat(0x2f333b),[0,0,HB+.03]);
+const rodGeo=new THREE.CylinderGeometry(1,1,1,14);
+const rod=(r,c)=>add(rodGeo,mat(c,{roughness:.4,metalness:.3}));
+const Y=new THREE.Vector3(0,1,0), va=new THREE.Vector3(), vb=new THREE.Vector3();
+function between(o,a,b,r){va.set(...a);vb.set(...b).sub(va);const len=vb.length();o.position.copy(va).addScaledVector(vb,.5);o.scale.set(r,len,r);o.quaternion.setFromUnitVectors(Y,vb.normalize());}
+const upper=ARMS.map(()=>rod(.012,0xd8dbe0)), lower=ARMS.map(()=>[rod(.0055,0x30343c),rod(.0055,0x30343c)]);
+const motors=ARMS.map(a=>{const m=add(new THREE.CylinderGeometry(.03,.03,.05,24),mat(0x3f6fb0),a.S);m.quaternion.setFromUnitVectors(Y,new THREE.Vector3(...a.v));return m;});
+const plat=add(new THREE.CylinderGeometry(RP,RP,.016,40).rotateX(PI/2),mat(0x2f7de1));
+const head=new THREE.Group();scene.add(head);
+add(new THREE.CylinderGeometry(.013,.013,TOOL-.012,20).rotateX(PI/2),mat(0x444a55),[0,0,-(TOOL-.012)/2-.008],head);
+add(new THREE.CylinderGeometry(.011,.011,.006,20).rotateX(PI/2),mat(0x111317),[0,0,-TOOL+.003],head);
+box(.05,.006,.008,mat(0xffd84d),[.012,0,-.02],head);
+function drawRobot(){
+  const b=B.plat, q=new THREE.Quaternion(data.xquat[4*b+1],data.xquat[4*b+2],data.xquat[4*b+3],data.xquat[4*b]), P=platform(), v=new THREE.Vector3();
+  ARMS.forEach((a,i)=>{
+    const E=elbow(i,data.qpos[9*i]);between(upper[i],a.S,E,.012);
+    lower[i].forEach((o,k)=>{const s=k?-ROD_S:ROD_S;v.set(RP*a.u[0]+a.v[0]*s,RP*a.u[1]+a.v[1]*s,0).applyQuaternion(q);
+      between(o,[E[0]+a.v[0]*s,E[1]+a.v[1]*s,E[2]],[P[0]+v.x,P[1]+v.y,P[2]+v.z],.0055);});
+  });
+  plat.position.set(...P);plat.quaternion.copy(q);head.position.set(...P);head.rotation.set(0,0,wristAngle());
+}
+
+// ================= cameras =================
+const CW=640, CH=360, FY=CH/2/Math.tan(42*PI/360);
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const CV_FLIP=new THREE.Matrix4().makeScale(1,-1,-1);
+const camera2d=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;};
+function makeCam(pos,at,up,fov=42){const c=new THREE.PerspectiveCamera(fov,CW/CH,.02,4);c.position.set(...pos);c.up.set(...up);c.lookAt(...at);c.updateMatrixWorld();return c;}
+// overhead camera: upstream of the robot frame. Its real pose and lens differ from the drawing values.
+const DRAWING={pos:[-.38,0,.56],at:[-.38,0,0]};
+const over=makeCam([-.364,.014,.575],[-.355,-.004,0],[.02,1,0]);
+const TRUE={fx:FY*1.035,fy:FY*1.035,cx:CW/2+9,cy:CH/2-7,k1:.11};
+over.setViewOffset(CW,CH,-(TRUE.cx-CW/2),-(TRUE.cy-CH/2),CW,CH);
+over.fov=2*Math.atan(CH/2/TRUE.fy)*180/PI;over.updateProjectionMatrix();
+const side=makeCam([.05,-.78,.36],[-.08,0,.14],[0,0,1],46);
+const wristCam=makeCam([0,0,0],[0,0,-1],[0,1,0],62);
+function undistort(xd,yd,k1){let x=xd,y=yd;for(let i=0;i<10;i++){const s=1+k1*(x*x+y*y);x=xd/s;y=yd/s;}return [x,y];}
+const mapX=new Float32Array(CW*CH), mapY=new Float32Array(CW*CH);
+for(let v=0;v<CH;v++)for(let u=0;u<CW;u++){const [x,y]=undistort((u-TRUE.cx)/TRUE.fx,(v-TRUE.cy)/TRUE.fy,TRUE.k1);mapX[v*CW+u]=x*TRUE.fx+TRUE.cx;mapY[v*CW+u]=y*TRUE.fy+TRUE.cy;}
+const mx=cv.matFromArray(CH,CW,cv.CV_32FC1,mapX), my=cv.matFromArray(CH,CW,cv.CV_32FC1,mapY);
+const half=new Float32Array(CW*CH/4), halfY=new Float32Array(CW*CH/4);
+for(let v=0;v<CH/2;v++)for(let u=0;u<CW/2;u++){const i=2*v*CW+2*u;half[v*CW/2+u]=mapX[i]/2;halfY[v*CW/2+u]=mapY[i]/2;}
+const hx=cv.matFromArray(CH/2,CW/2,cv.CV_32FC1,half), hy=cv.matFromArray(CH/2,CW/2,cv.CV_32FC1,halfY);
+const NOISE=new Int8Array(1<<18);for(let i=0;i<NOISE.length;i++)NOISE[i]=Math.round(5*Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random()));
+function noise(ctx,w,h){const im=ctx.getImageData(0,0,w,h), d=im.data;let k=(Math.random()*NOISE.length)|0;
+  for(let i=0;i<d.length;i+=4){const n=NOISE[k=(k+1)&(NOISE.length-1)];d[i]+=n;d[i+1]+=n;d[i+2]+=NOISE[(k+7777)&(NOISE.length-1)];}ctx.putImageData(im,0,0);}
+function picture(cam,ctx,w,h,lens,blur){              // what a camera sees: changing light, motion blur, lens defect, noise
+  hemi.intensity=1.6*(1+.22*Math.sin(simT/6)+.03*Math.sin(simT*31));
+  sensor.render(scene,cam);ctx.drawImage(sensor.domElement,0,0,w,h);
+  if(blur&&beltV){const moving=pieces.filter(p=>p.state==='belt');moving.forEach(p=>p.mesh.position.x-=beltV*.012);
+    sensor.render(scene,cam);ctx.globalAlpha=.5;ctx.drawImage(sensor.domElement,0,0,w,h);ctx.globalAlpha=1;moving.forEach(p=>p.mesh.position.x+=beltV*.012);}
+  hemi.intensity=1.6;
+  if(!lens){noise(ctx,w,h);return;}
+  const src=cv.matFromImageData(ctx.getImageData(0,0,w,h)), dst=new cv.Mat();
+  cv.remap(src,dst,w===CW?mx:hx,w===CW?my:hy,cv.INTER_LINEAR,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(dst.data),w,h),0,0);src.delete();dst.delete();
+  noise(ctx,w,h);
+}
+function placeWristCam(){const p=platform(),a=wristAngle();wristCam.position.set(p[0]-.05*Math.cos(a),p[1]-.05*Math.sin(a),p[2]-.02);
+  wristCam.up.set(Math.cos(a),Math.sin(a),0);wristCam.lookAt(p[0]+.01*Math.cos(a),p[1]+.01*Math.sin(a),p[2]-.3);wristCam.updateMatrixWorld();}
+
+// ================= camera model used by the robot (calibrated or not) =================
+let calib=null;                                       // {fx,fy,cx,cy,k1, pose: 3x4 camera-to-world}
+const poseOf=cam=>{cam.updateMatrixWorld();return cam.matrixWorld.clone().multiply(CV_FLIP);};
+const guess=()=>({fx:FY,fy:FY,cx:CW/2,cy:CH/2,k1:0,pose:poseOf(makeCam(DRAWING.pos,DRAWING.at,[0,1,0]))});
+const model_=()=>calib||guess();
+function rayToPlane(u,v,z,m){                         // pixel -> point on the horizontal plane at height z
+  const [x,y]=undistort((u-m.cx)/m.fx,(v-m.cy)/m.fy,m.k1);
+  const o=new THREE.Vector3().setFromMatrixPosition(m.pose), d=new THREE.Vector3(x,y,1).applyMatrix4(m.pose).sub(o);
+  const t=(z-o.z)/d.z;return [o.x+t*d.x,o.y+t*d.y];
+}
+function project(p,m,inv){const q=new THREE.Vector3(...p).applyMatrix4(inv), x=q.x/q.z, y=q.y/q.z, k=1+m.k1*(x*x+y*y);return [x*k*m.fx+m.cx,y*k*m.fy+m.cy];}
+
+// ================= colored blobs (pieces, calibration dots) =================
+const work2d=camera2d(CW,CH).getContext('2d',{willReadFrequently:true});
+function blobs(minArea){
+  const src=cv.matFromImageData(work2d.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat(), mask=new cv.Mat(CH,CW,cv.CV_8UC1);
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const d=hsv.data, md=mask.data;for(let i=0;i<CW*CH;i++)md[i]=d[3*i+1]>115&&d[3*i+2]>45?255:0;
+  const kern=cv.Mat.ones(3,3,cv.CV_8U);cv.morphologyEx(mask,mask,cv.MORPH_OPEN,kern);kern.delete();
+  const cs=new cv.MatVector(), h=new cv.Mat(), out=[];
+  cv.findContours(mask,cs,h,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_NONE);
+  for(let i=0;i<cs.size();i++){
+    const c=cs.get(i), area=cv.contourArea(c);
+    if(area>minArea){
+      const r=cv.boundingRect(c), M=cv.moments(c), pts=[];
+      for(let k=0;k<c.data32S.length;k+=2)pts.push([c.data32S[k],c.data32S[k+1]]);
+      out.push({area,pts,u:M.m10/M.m00,v:M.m01/M.m00,edge:r.x<=2||r.y<=2||r.x+r.width>=CW-2||r.y+r.height>=CH-2});
+    }
+    c.delete();
+  }
+  src.delete();rgb.delete();hsv.delete();mask.delete();cs.delete();h.delete();
+  return out;
+}
+
+// ================= calibration: nothing about the board is given to the solver =================
+const board=new THREE.Group();board.visible=false;scene.add(board);
+box(.3,.2,.004,mat(0xf4f4f4),[0,0,-.002],board);
+const DOTS=[];
+for(let j=0;j<4;j++)for(let i=0;i<5;i++){const p=[-.11+.055*i,.066-.044*j,0];DOTS.push(p);add(new THREE.CircleGeometry(.008,24),new THREE.MeshBasicMaterial({color:0x1040d0}),[p[0],p[1],.0006],board);}
+const POSES=[[[-.38,0,.09],0,.06],[[-.38,.01,.14],.05,.42],[[-.39,-.01,.17],.4,.02],[[-.37,0,.12],-.34,-.3],[[-.38,0,.13],.1,-.4]];
+function solve(A,b){const n=b.length;for(let i=0;i<n;i++){let p=i;for(let r=i+1;r<n;r++)if(Math.abs(A[r][i])>Math.abs(A[p][i]))p=r;[A[i],A[p]]=[A[p],A[i]];[b[i],b[p]]=[b[p],b[i]];
+  for(let r=i+1;r<n;r++){const f=A[r][i]/A[i][i];for(let c=i;c<n;c++)A[r][c]-=f*A[i][c];b[r]-=f*b[i];}}
+  const x=Array(n).fill(0);for(let i=n-1;i>=0;i--){let s=b[i];for(let c=i+1;c<n;c++)s-=A[i][c]*x[c];x[i]=s/A[i][i];}return x;}
+function pnp(obj,img,m){                             // board pose in front of a camera (OpenCV), returns board -> camera
+  const O=cv.matFromArray(obj.length,1,cv.CV_32FC3,obj.flat()), I=cv.matFromArray(img.length,1,cv.CV_32FC2,img.flat());
+  const K=cv.matFromArray(3,3,cv.CV_64F,[m.fx,0,m.cx,0,m.fy,m.cy,0,0,1]), D=cv.matFromArray(5,1,cv.CV_64F,[m.k1,0,0,0,0]);
+  const r=new cv.Mat(), t=new cv.Mat(), R=new cv.Mat();cv.solvePnP(O,I,K,D,r,t,false,cv.SOLVEPNP_ITERATIVE);cv.Rodrigues(r,R);
+  const a=R.data64F, b=t.data64F, M=new THREE.Matrix4().set(a[0],a[1],a[2],b[0], a[3],a[4],a[5],b[1], a[6],a[7],a[8],b[2], 0,0,0,1);
+  [O,I,K,D,r,t,R].forEach(x=>x.delete());return M;
+}
+async function fitLens(views){                        // fits the lens AND the unknown pose of every board picture together
+  const g={fx:FY,fy:FY,cx:CW/2,cy:CH/2,k1:0};
+  let p=[g.fx,g.fy,g.cx,g.cy,0];
+  const q0=[];
+  for(const img of views){const M=pnp(DOTS,img,g), t=new THREE.Vector3(), q=new THREE.Quaternion();M.decompose(t,q,new THREE.Vector3());q0.push(q);p.push(0,0,0,t.x,t.y,t.z);}
+  const res=(p,k)=>{const o=5+6*k, r=new THREE.Vector3(p[o],p[o+1],p[o+2]), a=r.length(), q=new THREE.Quaternion().setFromAxisAngle(a?r.divideScalar(a):new THREE.Vector3(1,0,0),a).multiply(q0[k]);
+    const v=new THREE.Vector3(), out=[];DOTS.forEach((d,i)=>{v.set(...d).applyQuaternion(q);v.x+=p[o+3];v.y+=p[o+4];v.z+=p[o+5];const x=v.x/v.z,y=v.y/v.z,s=1+p[4]*(x*x+y*y);
+      out.push(x*s*p[0]+p[2]-views[k][i][0], y*s*p[1]+p[3]-views[k][i][1]);});return out;};
+  const all=p=>views.flatMap((_,k)=>res(p,k));
+  const step=p.map((_,i)=>i<4?.5:i===4?1e-4:1e-5);
+  let r=all(p), cost=r.reduce((s,v)=>s+v*v,0), lam=1e-2;
+  for(let it=0;it<60;it++){
+    const J=step.map((h,k)=>{const q=p.slice();q[k]+=h;return all(q).map((v,i)=>(v-r[i])/h);});
+    const A=J.map(a=>J.map(b=>a.reduce((s,v,i)=>s+v*b[i],0))), g_=J.map(a=>-a.reduce((s,v,i)=>s+v*r[i],0));
+    A.forEach((row,i)=>row[i]*=1+lam);
+    const d=solve(A,g_), q=p.map((v,i)=>v+d[i]), rq=all(q), c=rq.reduce((s,v)=>s+v*v,0);
+    if(c<cost){const done=cost-c<1e-4;p=q;r=rq;cost=c;lam*=.3;if(done)break;}else lam*=8;
+    await wait(0);
+  }
+  return {intr:{fx:p[0],fy:p[1],cx:p[2],cy:p[3],k1:p[4]},rms:Math.sqrt(cost/(20*views.length))};
+}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+let calibrating=false, calibBelt=false, touch=null;
+function calibControl(dt){
+  valve=false;
+  if(touch){touch.t+=dt;const u=ease(Math.min(1,touch.t/touch.T)), p=touch.from.map((v,i)=>v+(touch.to[i]-v)*u);command(p,0,[0,0,0]);last=p;
+    if(touch.t>=touch.T+.15){const d=touch.done;touch=null;d();}}
+  else command(last,0,[0,0,0]);
+}
+const goTo=(to,T)=>new Promise(done=>{touch={from:[...last],to,T,t:0,done};});
+function dots(cam=over){
+  picture(cam,work2d,CW,CH,true,true);
+  const found=blobs(30).filter(b=>!b.edge);
+  if(found.length!==20)throw new Error(`saw ${found.length} of 20 dots`);
+  found.sort((a,b)=>a.v-b.v);
+  return [0,1,2,3].flatMap(j=>found.slice(5*j,5*j+5).sort((a,b)=>a.u-b.u)).map(b=>[b.u,b.v]);
+}
+async function calibrate(){
+  if(calibrating)return null;calibrating=true;calibBelt=false;const wasRunning=running;running=false;resetPieces();last=[...HOME];buttons();
+  try{
+    board.visible=true;const views=[], views2=[];
+    for(let k=0;k<POSES.length;k++){
+      const [p,rx,ry]=POSES[k];board.position.set(...p);board.rotation.set(rx,ry,0);board.updateMatrixWorld();
+      say(`Calibration 1 of 3: lens, picture ${k+1} of ${POSES.length}`,'The board is held at unknown angles. The software sees only the dots.');
+      await wait(700);views.push(dots());views2.push(dots(overR));
+    }
+    say('Calibration 1 of 3: fitting the lens','Lens values and all board poses are solved together.');await wait(50);
+    const {intr,rms}=await fitLens(views);
+    const fit2=await fitLens(views2);
+    // 2: the board lies on the belt at a position nobody measured
+    board.position.set(-.38+rnd(-.03,.03),rnd(-.01,.01),BELT.top+.004);board.rotation.set(0,0,rnd(-.05,.05));board.updateMatrixWorld();
+    say('Calibration 2 of 3: board on the belt','The camera takes a picture and the belt sensor is read.');await wait(900);
+    const img=dots(), img2=dots(overR), enc0=encoder(), x0=board.position.x, t0=travel;
+    say('Calibration 2 of 3: moving the board to the robot','The belt sensor measures the distance.');calibBelt=true;
+    while(travel-t0<.38){board.position.x=x0+(travel-t0);await wait(20);}
+    calibBelt=false;board.position.x=x0+(travel-t0);board.updateMatrixWorld();await wait(200);
+    const shift=encoder()-enc0;
+    // 3: the robot touches three dots; its own motor readings give their positions
+    const ids=[0,4,15], got=[];
+    for(const [n,i] of ids.entries()){
+      say(`Calibration 3 of 3: touching dot ${n+1} of 3`,'This imitates an operator jogging the tool onto a dot.');
+      const w=new THREE.Vector3(...DOTS[i]).applyMatrix4(board.matrixWorld);
+      const aim=[w.x+.0004*gauss(),w.y+.0004*gauss(),w.z+TOOL];
+      await goTo([aim[0],aim[1],aim[2]+.04],.7);await goTo(aim,.4);got.push(aim);await goTo([aim[0],aim[1],aim[2]+.04],.3);
+    }
+    await goTo(HOME,.7);
+    // board -> robot: rotation about z and translation that best fit the three touched dots
+    const mean=a=>[0,1,2].map(k=>a.reduce((s,p)=>s+p[k],0)/a.length), md=mean(ids.map(i=>DOTS[i])), mg=mean(got);
+    let sc=0,ss=0;ids.forEach((i,n)=>{const ax=DOTS[i][0]-md[0],ay=DOTS[i][1]-md[1],bx=got[n][0]-mg[0],by=got[n][1]-mg[1];sc+=ax*bx+ay*by;ss+=ax*by-ay*bx;});
+    const th=Math.atan2(ss,sc), c=Math.cos(th), s=Math.sin(th);
+    const obj=DOTS.map(d=>{const x=d[0]-md[0],y=d[1]-md[1];return [mg[0]+c*x-s*y-shift, mg[1]+s*x+c*y, mg[2]-TOOL];});
+    const before=guess();calib={...intr,pose:pnp(obj,img,intr).invert()};
+    calib.right={...fit2.intr,pose:pnp(obj,img2,fit2.intr).invert()};
+    calib.beltZ=obj.reduce((s,p)=>s+p[2],0)/obj.length-.0046;                 // the board is 4.6 mm thick
+    const inv2=calib.right.pose.clone().invert();
+    calib.sbias=obj.reduce((s,p,i)=>s+triangulate(img[i],img2[i],calib,calib.right)[2]-p[2],0)/obj.length;
+    const where=m=>new THREE.Vector3().setFromMatrixPosition(m.pose), truth=where({pose:poseOf(over)}), top=BELT.top+.02;
+    const beltErr=m=>{let s=0,n=0;const inv=poseOf(over).invert();for(let x=-.5;x<=-.24;x+=.065)for(let y=-.06;y<=.061;y+=.04){
+      const [u,v]=project([x,y,top],TRUE,inv), q=rayToPlane(u,v,top,m);s+=Math.hypot(q[0]-x,q[1]-y);n++;}return 1000*s/n;};
+    $('caltable').innerHTML=`<tr><th>Camera</th><th>Before</th><th>Calibrated</th></tr>
+      <tr><td>Position error (mm)</td><td>${(1000*where(before).distanceTo(truth)).toFixed(1)}</td><td>${(1000*where(calib).distanceTo(truth)).toFixed(1)}</td></tr>
+      <tr><td>Error on the belt (mm)</td><td>${beltErr(before).toFixed(1)}</td><td>${beltErr(calib).toFixed(1)}</td></tr>`;
+    say('Camera calibrated',`Lens fit error (RMS): ${rms.toFixed(2)} pixels.`);
+    return {rms,err:beltErr(calib)};
+  }catch(err){say('Calibration failed: '+(err?.message||err));console.error(err);return null;}
+  finally{board.visible=false;calibrating=false;calibBelt=false;touch=null;running=wasRunning;tracks=[];pending=[];seen=[];buttons();}
+}
+// ================= 3D perception: a depth camera and a stereo pair =================
+const overR=makeCam([-.284,.012,.572],[-.31,-.006,0],[.02,1,0]);          // second camera, about 8 cm from the first
+overR.setViewOffset(CW,CH,-(TRUE.cx-CW/2),-(TRUE.cy-CH/2),CW,CH);overR.fov=over.fov;overR.updateProjectionMatrix();
+let method='depth', leftPix=null, rightPix=null, depthZ=null;
+let cmp_, picks;
+function resetCompare(){cmp_={depth:{sum:0,n:0,fail:0},stereo:{sum:0,n:0,fail:0}};picks={depth:{ok:0,failed:0},stereo:{ok:0,failed:0}};}
+resetCompare();
+const beltZ=()=>calib?.beltZ??BELT.top;
+const work2dR=camera2d(CW,CH).getContext('2d',{willReadFrequently:true});
+const depth2d=camera2d(CW/2,CH/2).getContext('2d',{willReadFrequently:true});
+const depthMat=new THREE.ShaderMaterial({vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.0);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float d=floor(z*20000.0+0.5);gl_FragColor=vec4(floor(d/256.0)/255.0,mod(d,256.0)/255.0,0.0,1.0);}'});
+function takeDepth(){                                 // simulated sensor: true distance plus noise, frame bias and missing pixels
+  const bg=scene.background;scene.background=new THREE.Color(0);scene.overrideMaterial=depthMat;
+  sensor.render(scene,over);depth2d.drawImage(sensor.domElement,0,0,CW/2,CH/2);scene.overrideMaterial=null;scene.background=bg;
+  const src=cv.matFromImageData(depth2d.getImageData(0,0,CW/2,CH/2)), dst=new cv.Mat();
+  cv.remap(src,dst,hx,hy,cv.INTER_NEAREST,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  const d=dst.data, bias=.0008*gauss();depthZ=depthZ||new Float32Array(CW*CH/4);
+  let k=(Math.random()*NOISE.length)|0;
+  for(let i=0;i<depthZ.length;i++){const raw=d[4*i]*256+d[4*i+1];k=(k+1)&(NOISE.length-1);
+    depthZ[i]=!raw||Math.random()<.02?0:raw/20000+bias+.0004*NOISE[k];}
+  src.delete();dst.delete();
+}
+function takeRight(){picture(overR,work2dR,CW,CH,true,true);rightPix=work2dR.getImageData(0,0,CW,CH);}
+const inside=(pts,x,y)=>{let c=false;for(let i=0,j=pts.length-1;i<pts.length;j=i++){const a=pts[i],b=pts[j];if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])c=!c;}return c;};
+function region(b,grow){                              // outline bounding box and the outline scaled about its centre
+  const xs=b.pts.map(p=>p[0]), ys=b.pts.map(p=>p[1]), poly=b.pts.filter((_,i)=>i%3===0).map(p=>[b.u+(p[0]-b.u)*grow,b.v+(p[1]-b.v)*grow]);
+  return {x0:Math.max(0,Math.min(...xs)-8),x1:Math.min(CW-2,Math.max(...xs)+8),y0:Math.max(0,Math.min(...ys)-8),y1:Math.min(CH-2,Math.max(...ys)+8),poly};
+}
+const median=a=>a.sort((p,q)=>p-q)[a.length>>1];
+function depthHeight(b,m){
+  const {x0,x1,y0,y1,poly}=region(b,1), ring=region(b,1.3).poly, o=m.pose.elements, top=[], floor=[];
+  for(let v=2*Math.ceil(y0/2);v<=y1;v+=2)for(let u=2*Math.ceil(x0/2);u<=x1;u+=2){
+    const d=depthZ[(v/2)*(CW/2)+u/2];if(!d)continue;
+    const inp=inside(poly,u,v);if(!inp&&inside(ring,u,v))continue;
+    const [x,y]=undistort((u-m.cx)/m.fx,(v-m.cy)/m.fy,m.k1), z=o[2]*x*d+o[6]*y*d+o[10]*d+o[14];
+    (inp?top:floor).push(z);
+  }
+  if(top.length<20||floor.length<20)return null;
+  top.sort((p,q)=>p-q);const hi=top[Math.floor(.9*top.length)];
+  return median(top.filter(z=>z>hi-.005))-median(floor);
+}
+function triangulate(p1,p2,m1,m2){                    // middle of the shortest line between the two camera rays
+  const ray=(p,m)=>{const [x,y]=undistort((p[0]-m.cx)/m.fx,(p[1]-m.cy)/m.fy,m.k1), o=new THREE.Vector3().setFromMatrixPosition(m.pose);return [o,new THREE.Vector3(x,y,1).applyMatrix4(m.pose).sub(o).normalize()];};
+  const [o1,d1]=ray(p1,m1), [o2,d2]=ray(p2,m2), w=o1.clone().sub(o2), b=d1.dot(d2), d=d1.dot(w), e=d2.dot(w), den=1-b*b;
+  const a=o1.addScaledVector(d1,(b*e-d)/den), c=o2.addScaledVector(d2,(e-b*d)/den);
+  return a.add(c).multiplyScalar(.5).toArray();
+}
+function stereoHeight(b,m){                           // plane sweep: which height makes the right image agree with the left?
+  if(!calib?.right||!rightPix)return null;
+  const r=calib.right, inv=r.pose.clone().invert().elements, P=m.pose.elements, {x0,x1,y0,y1,poly}=region(b,1.05);
+  const L=leftPix.data, R=rightPix.data, S=[];
+  for(let v=Math.floor(y0);v<=y1;v+=1)for(let u=Math.floor(x0);u<=x1;u+=1){
+    if(!inside(poly,u,v))continue;
+    const [x,y]=undistort((u-m.cx)/m.fx,(v-m.cy)/m.fy,m.k1);
+    S.push([P[0]*x+P[4]*y+P[8],P[1]*x+P[5]*y+P[9],P[2]*x+P[6]*y+P[10],4*(v*CW+u)]);
+  }
+  if(S.length<20)return null;
+  const cost=[], H0=-.004, STEP=.0015;
+  for(let n=0;n<31;n++){
+    const z=beltZ()+H0+n*STEP+calib.sbias;let sum=0,cnt=0;
+    for(const [dx,dy,dz,i] of S){
+      const t=(z-P[14])/dz, X=P[12]+t*dx, Y=P[13]+t*dy;
+      const qx=inv[0]*X+inv[4]*Y+inv[8]*z+inv[12], qy=inv[1]*X+inv[5]*Y+inv[9]*z+inv[13], qz=inv[2]*X+inv[6]*Y+inv[10]*z+inv[14];
+      const x=qx/qz, y=qy/qz, k=1+r.k1*(x*x+y*y), u=x*k*r.fx+r.cx, v=y*k*r.fy+r.cy;
+      if(!(u>=0&&v>=0&&u<CW-1&&v<CH-1))continue;
+      const u0=u|0, v0=v|0, a=u-u0, c=v-v0, j=4*(v0*CW+u0);
+      for(let ch=0;ch<3;ch++){const s=(R[j+ch]*(1-a)+R[j+4+ch]*a)*(1-c)+(R[j+4*CW+ch]*(1-a)+R[j+4*CW+4+ch]*a)*c;sum+=Math.min(120,Math.abs(s-L[i+ch]));}
+      cnt++;
+    }
+    cost.push(cnt>S.length*.8?sum/cnt:1e9);
+  }
+  let n=cost.indexOf(Math.min(...cost));if(n<=0||n>=cost.length-1||cost[n]>1e8)return null;
+  const d=cost[n-1]-2*cost[n]+cost[n+1];
+  const res=H0+(n+(d>0?.5*(cost[n-1]-cost[n+1])/d:0))*STEP;
+  return res<.006?null:res;                          // implausible: treat as no result
+}
+// ================= belt, belt sensor, pieces and suction =================
+const COLORS={red:0xe0312f,blue:0x1f6fe0,green:0x1fa84a}, CNAMES=Object.keys(COLORS);
+let order=[{n:2,color:'red',shape:'circle'},{n:1,color:'blue',shape:'square'}], orderDoneAt=null, slot=0;
+const resetOrder=()=>{order.forEach(o=>o.done=o.claim=0);orderDoneAt=null;slot=0;};
+function randomOrder(){
+  order=[];for(let k=0;k<3;k++){const c=CNAMES[Math.floor(Math.random()*3)], s=SHAPES[Math.floor(Math.random()*3)], o=order.find(o=>o.color===c&&o.shape===s);o?o.n++:order.push({n:1,color:c,shape:s});}
+}
+resetOrder();
+const pieces=pieceInfo.map((info,i)=>{const mesh=add(shapeGeo(info.shape,.022,2*info.half),mat(0xffffff));mesh.visible=false;return {...info,i,mesh,state:'off',t:0};});
+let tracks=[], belt=.08, running=false, simT=0, nextAt=0, travel=0, beltV=0;
+const encoder=()=>Math.round(travel*1.003/.0005)*.0005;          // 0.5 mm steps and a 0.3 % scale error
+const count={made:0,picked:0,right:0,wrong:0,missed:0,dropped:0,failed:0,orders:0};
+let errSum=0, errN=0, encV=0, encLast=0, encT=0;
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const gauss=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function place(p,pos,yaw){
+  const q=Q.piece(p.i), v=V.piece(p.i);
+  [...pos,Math.cos(yaw/2),0,0,Math.sin(yaw/2)].forEach((x,k)=>data.qpos[q+k]=x);for(let k=0;k<6;k++)data.qvel[v+k]=0;
+}
+const park=p=>{p.state='off';p.mesh.visible=false;place(p,[3+.1*p.i,3,1],0);};
+const pos=p=>bodyPos(B.piece(p.i));
+function spawn(){
+  const free=pieces.filter(p=>p.state==='off');if(!free.length)return;
+  let p=free[Math.floor(Math.random()*free.length)];
+  const need=order.filter(o=>o.done+o.claim<o.n), want=need.length&&Math.random()<.45?need[Math.floor(Math.random()*need.length)]:null;   // feeder setting
+  if(want){const match=free.filter(q=>q.shape===want.shape);if(match.length)p=match[Math.floor(Math.random()*match.length)];}
+  p.state='belt';p.lost=false;p.item=null;p.mesh.visible=true;p.color=want&&p.shape===want.shape?want.color:CNAMES[Math.floor(Math.random()*3)];p.mesh.material.color.set(COLORS[p.color]);
+  place(p,[BELT.from+.05,rnd(-.045,.045),BELT.top+p.half+.001],rnd(-PI,PI));mj.mj_forward(model,data);count.made++;
+}
+function resetPieces(){
+  pieces.forEach(park);tracks=[];pending=[];job=null;held=null;valve=false;vac=0;nextAt=simT;
+  Object.keys(count).forEach(k=>count[k]=0);errSum=errN=0;resetOrder();resetCompare();
+  mj.mj_forward(model,data);
+}
+function beltStep(dt,on){                            // the belt surface really moves and drags the pieces by friction
+  beltV=on?belt*(1+.03*Math.sin(2*PI*simT/5)+.01*Math.sin(2*PI*simT/.7)):0;
+  travel+=beltV*dt;data.qpos[Q.belt]=0;data.qvel[V.belt]=beltV;
+}
+let valve=false, vac=0, held=null;                   // held = {p, off, yaw}
+let cupLast=tool();
+function suction(dt){
+  vac+=((valve?1:0)-vac)*Math.min(1,dt/.05);         // the vacuum takes time to build and to release
+  const c=tool(), cv_=c.map((v,k)=>(v-cupLast[k])/dt);cupLast=c;
+  if(!held&&valve&&vac>.5){
+    for(const p of pieces){
+      if(p.state!=='belt')continue;
+      const o=pos(p), d=Math.hypot(o[0]-c[0],o[1]-c[1]), gap=c[2]-(o[2]+p.half);
+      const seal=clamp(1-(d-(INR[p.shape]-CUPR))/.008,0,1);
+      if(gap<.0025&&gap>-.006&&seal>.35){const w=wristAngle(), cw=Math.cos(-w), sw=Math.sin(-w), dx=o[0]-c[0], dy=o[1]-c[1];
+        held={p,seal,off:[cw*dx-sw*dy,sw*dx+cw*dy,o[2]-c[2]],yaw:yawOf(p)-w};p.state='held';break;}
+    }
+  }
+  if(!held)return;
+  const p=held.p, b=B.piece(p.i), o=pos(p), w=wristAngle(), cw=Math.cos(w), sw=Math.sin(w), [ox,oy,oz]=held.off;
+  const want=[c[0]+cw*ox-sw*oy, c[1]+sw*ox+cw*oy, c[2]+oz], e=want.map((v,k)=>v-o[k]), vel=V.piece(p.i), m=p.mass;
+  const f=e.map((x,k)=>m*(1e4*x-200*(data.qvel[vel+k]-cv_[k])));f[2]+=m*9.81;
+  const max=30000*PI*.008**2*held.seal*vac, lat=Math.hypot(f[0],f[1]);
+  if(lat>.6*max){f[0]*=.6*max/lat;f[1]*=.6*max/lat;}
+  f[2]=clamp(f[2],-max,max);
+  if(vac<.35||Math.hypot(...e)>.01){             // vacuum released, or the load was too much
+    if(valve){count.dropped++;}
+    data.xfrc_applied.fill(0,6*b,6*b+6);p.state='falling';p.t=simT;held=null;return;
+  }
+  const R=data.xmat, up=[R[9*b+2],R[9*b+5],R[9*b+8]];
+  const wl=[0,1,2].map(k=>data.qvel[vel+3+k]), ww=[0,1,2].map(r=>R[9*b+3*r]*wl[0]+R[9*b+3*r+1]*wl[1]+R[9*b+3*r+2]*wl[2]);
+  const I=m*.022**2/2, yawErr=wrap(w+held.yaw-yawOf(p));
+  const tq=[up[1],-up[0],yawErr].map((x,k)=>clamp(I*(1e4*x-200*ww[k]),-.04*held.seal,.04*held.seal));
+  [...f,...tq].forEach((v,k)=>data.xfrc_applied[6*b+k]=v);
+}
+const yawOf=p=>{const b=B.piece(p.i);return Math.atan2(data.xmat[9*b+3],data.xmat[9*b]);};
+function movePieces(){
+  if(running&&simT>=nextAt){spawn();nextAt=simT+.17/belt*rnd(1,1.25);}
+  for(const p of pieces){
+    if(p.state==='off'){place(p,[3+.1*p.i,3,1],0);continue;}
+    const o=pos(p);
+    if(p.state==='belt'){
+      if(o[0]>.2&&!p.lost){p.lost=true;if(order.some(i=>i.color===p.color&&i.shape===p.shape&&i.done+i.claim<i.n))count.missed++;}
+      if(o[0]>BELT.to-.02||o[2]<.03){p.lost=false;park(p);}
+    }else if(p.state==='falling'&&simT-p.t>.8){       // where did it come to rest?
+      const inTray=Math.abs(o[0]-TRAY.c[0])<TRAY.hx&&Math.abs(o[1]-TRAY.c[1])<TRAY.hy&&o[2]<.12;
+      if(inTray){p.state='binned';p.item&&p.item.color===p.color&&p.item.shape===p.shape?count.right++:count.wrong++;}
+      else{if(p.item){p.item.done--;p.item=null;}if(o[2]<.03||o[0]>.3)park(p);else p.state='belt';}
+    }
+  }
+}
+function orderCheck(){
+  if(orderDoneAt===null){
+    if(order.every(o=>o.done>=o.n)&&!pieces.some(p=>p.state==='falling'||p.state==='held')&&!job){orderDoneAt=simT;count.orders++;}
+  }else if(simT-orderDoneAt>3){pieces.filter(p=>p.state==='binned').forEach(park);if(demo)randomOrder();resetOrder();mj.mj_forward(model,data);}
+}
+function drawPieces(){for(const p of pieces)if(p.state!=='off'){const b=B.piece(p.i);p.mesh.position.set(...pos(p));
+  p.mesh.quaternion.set(data.xquat[4*b+1],data.xquat[4*b+2],data.xquat[4*b+3],data.xquat[4*b]);}}
+// ================= detection (with camera delay) and tracking (with the belt sensor) =================
+let seen=[], detectAt=0, pending=[];
+const LATENCY=.08;                                   // seconds between taking a picture and having the result
+function clip(sub,con){                               // intersection of two convex polygons
+  const area=p=>p.reduce((s,a,i)=>{const b=p[(i+1)%p.length];return s+a[0]*b[1]-b[0]*a[1];},0);
+  const dir=Math.sign(area(con))||1;let out=sub;
+  for(let i=0;i<con.length&&out.length;i++){const a=con[i],b=con[(i+1)%con.length];
+    const side=p=>dir*((b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]));
+    const next=[];out.forEach((p,k)=>{const q=out[(k+1)%out.length],sp=side(p),sq=side(q);if(sp>=0)next.push(p);if(sp*sq<0){const u=sp/(sp-sq);next.push([p[0]+u*(q[0]-p[0]),p[1]+u*(q[1]-p[1])]);}});out=next;}
+  return out;
+}
+function hullOf(pts){const s=[...pts].sort((a,b)=>a[0]-b[0]||a[1]-b[1]), half=l=>{const h=[];for(const p of l){while(h.length>1&&(h[h.length-1][0]-h[h.length-2][0])*(p[1]-h[h.length-2][1])-(h[h.length-1][1]-h[h.length-2][1])*(p[0]-h[h.length-2][0])<=0)h.pop();h.push(p);}h.pop();return h;};return [...half(s),...half(s.reverse())];}
+function topFace(pts,m,h){                            // remove the visible side walls from the outline, using the measured height
+  const o=new THREE.Vector3().setFromMatrixPosition(m.pose), k=(o.z-beltZ()-h)/(o.z-beltZ()), S=hullOf(pts);
+  const big=S.map(p=>[o.x+(p[0]-o.x)/k,o.y+(p[1]-o.y)/k]), T=clip(S,big);
+  return T.length>4?T:S;
+}
+function classify(pts){
+  const poly=cv.matFromArray(pts.length,1,cv.CV_32SC2,pts.flatMap(p=>[Math.round(p[0]*1e5),Math.round(p[1]*1e5)]));
+  const hull=new cv.Mat();cv.convexHull(poly,hull,false,true);
+  const A=Math.abs(cv.contourArea(hull)), L=cv.arcLength(hull,true), circ=4*PI*A/(L*L);
+  const M=cv.moments(hull), c=[M.m10/M.m00/1e5,M.m01/M.m00/1e5];
+  poly.delete();hull.delete();
+  const shape=circ>.93?'circle':circ>.775?'square':'triangle';
+  let angle=0;
+  if(shape!=='circle'){const n=shape==='square'?4:3;let sx=0,sy=0;
+    const dense=pts.flatMap((p,i)=>{const q=pts[(i+1)%pts.length];return Array.from({length:8},(_,k)=>[p[0]+(q[0]-p[0])*k/8,p[1]+(q[1]-p[1])*k/8]);});
+    for(const p of dense){const dx=p[0]-c[0],dy=p[1]-c[1],r=Math.hypot(dx,dy),th=Math.atan2(dy,dx),w=(r*40)**8;sx+=w*Math.cos(n*th);sy+=w*Math.sin(n*th);}
+    angle=Math.atan2(sy,sx)/n;}
+  return {shape,angle,circ,c};
+}
+function colorOf(pts){                                // dominant hue of the pixels inside an outline
+  const d=leftPix.data;let r=0,g=0,b=0;const cx=pts.reduce((s,p)=>s+p[0],0)/pts.length, cy=pts.reduce((s,p)=>s+p[1],0)/pts.length;
+  for(const p of pts){const i=4*(Math.round((p[1]+cy)/2)*CW+Math.round((p[0]+cx)/2));r+=d[i];g+=d[i+1];b+=d[i+2];}
+  return r>g&&r>b?'red':b>g?'blue':'green';
+}
+function capture(){                                  // the picture is taken now, the robot gets the result later
+  picture(over,work2d,CW,CH,true,true);
+  leftPix=work2d.getImageData(0,0,CW,CH);
+  const found_=blobs(150).filter(b=>!b.edge);
+  takeDepth();takeRight();
+  const m=model_(), found=[], real=pieces.filter(p=>p.state==='belt');
+  for(const b of found_){
+    const rough=rayToPlane(b.u,b.v,beltZ()+.02,m);if(Math.abs(rough[1])>.12||rough[0]>-.17)continue;          // only look upstream, where the robot is never in the way
+    const hd=depthHeight(b,m), hs=stereoHeight(b,m), h=method==='depth'?hd:hs;
+    const near=real.map(p=>[p,Math.hypot(pos(p)[0]-rough[0],pos(p)[1]-rough[1])]).sort((a,b)=>a[1]-b[1])[0];
+    if(near&&near[1]<.04){const th=2*near[0].half;                                   // only for the statistics
+      for(const [k,v] of [['depth',hd],['stereo',hs]])if(v!=null){cmp_[k].sum+=1000*Math.abs(v-th);cmp_[k].n++;}else cmp_[k].fail++;}
+    window.hl&&hl.push([near?near[0].half*2:0,hd,hs,rough[0],rough[1],near?near[0].shape:'']);
+    if(h==null)continue;
+    const hc=clamp(h,.008,.036), world=topFace(b.pts.map(p=>rayToPlane(p[0],p[1],beltZ()+hc,m)),m,hc), k=classify(world);
+    found.push({x:k.c[0],y:k.c[1],shape:k.shape,angle:k.angle,color:colorOf(b.pts),h:hc,pts:b.pts});
+  }
+  const truth=real.map(pos);
+  pending.push({ready:simT+LATENCY,enc:encoder(),found,truth});
+}
+function deliver(){
+  while(pending.length&&pending[0].ready<=simT){
+    const {enc,found,truth}=pending.shift();seen=found;
+    for(const s of found){
+      let t=tracks.find(t=>Math.hypot(t.x+(enc-t.enc)-s.x,t.y-s.y)<.04);
+      if(!t){t={x:s.x,y:s.y,enc,votes:{},n:0,done:false,h:null};tracks.push(t);}
+      const moved=t.x+(enc-t.enc);t.x=moved+(s.x-moved)/Math.min(5,t.n+1);t.y+=(s.y-t.y)/Math.min(5,t.n+1);t.enc=enc;t.angle=s.angle;t.n++;t.hs=t.h==null?[]:t.hs;t.hs.push(s.h);if(t.hs.length>15)t.hs.shift();t.h=median(t.hs.slice());
+      t.cv=t.cv||{};t.cv[s.color]=(t.cv[s.color]||0)+1;t.color=Object.keys(t.cv).reduce((a,b)=>t.cv[a]>=t.cv[b]?a:b);
+      t.votes[s.shape]=(t.votes[s.shape]||0)+1;t.shape=Object.keys(t.votes).reduce((a,b)=>t.votes[a]>=t.votes[b]?a:b);
+      const near=truth.map(o=>Math.hypot(o[0]-s.x,o[1]-s.y)).sort((a,b)=>a-b)[0];   // only for the statistics
+      if(near<.06){errSum+=1000*near;errN++;}
+    }
+  }
+  tracks=tracks.filter(t=>predict(t,0)[0]<.22);         // used tracks stay, so a claimed piece is not tracked twice
+}
+const predict=(t,ahead)=>[t.x+(encoder()-t.enc)+encV*ahead,t.y];
+function readEncoder(){if(simT-encT>=.1){const e=encoder(), v=(e-encLast)/(simT-encT);encV+=.5*(v-encV);encLast=e;encT=simT;}}
+// ================= the pick-and-place job =================
+let job=null, last=[...HOME], wristCmd=0;
+const ease=u=>u*u*(3-2*u);
+const move=(to,T,w)=>{let a=null,w0=0;return {T,t:0,target:u=>{a=a||[...last];const b=typeof to==='function'?to():to;return a.map((v,i)=>v+(b[i]-v)*ease(u));},wrist:w==null?null:u=>{if(u<=0)w0=wristCmd;return w0+wrap(w-w0)*ease(u);}};};
+const stay=(to,T,end,begin)=>({T,t:0,target:()=>{begin?.();begin=null;return typeof to==='function'?to():to;},end});
+function startJob(t){
+  const sym=t.shape==='square'?PI/2:t.shape==='triangle'?2*PI/3:0;
+  const at=z=>()=>{const p=predict(t,0);return [p[0],p[1],z];};
+  const item=t.item, h=clamp(t.h,.008,.036), bin=SLOTXY[slot%SLOTXY.length], level=Math.floor(slot/SLOTXY.length)*.02;slot++;item.claim++;
+  const wristTo=sym?wrap(t.angle,sym):0, top=beltZ()+h;
+  const grab=move(at(top-.0028+TOOL),.22);
+  job={t,item,list:[
+    move(at(top+.05+TOOL),.45,wristTo),
+    {...grab,target:u=>{valve=true;return grab.target(u);}},
+    stay(at(top-.0028+TOOL),.14,()=>{if(!held){window.fl&&fl.push({h,t:t.h,sh:t.shape,tool:tool(),pc:pieces.filter(p=>p.state==='belt').map(p=>[...pos(p),p.half,p.shape]).sort((a,b)=>Math.hypot(a[0]-tool()[0],a[1]-tool()[1])-Math.hypot(b[0]-tool()[0],b[1]-tool()[1]))[0]});count.failed++;picks[method].failed++;item.claim--;slot--;job.list.splice(1);job.list.push(move(HOME,.4));valve=false;}else{count.picked++;picks[method].ok++;held.p.item=item;}}),
+    move(()=>{const p=predict(t,0);return [p[0],p[1],top+.07+TOOL];},.18),
+    move([bin[0],bin[1],.12+h+TOOL],.5,sym?0:null),
+    move([bin[0],bin[1],.028+h+level+TOOL],.25),
+    stay([bin[0],bin[1],.028+h+level+TOOL],.18,null,()=>{if(held&&held.p.item===item){item.claim--;item.done++;}else{item.claim--;slot--;}valve=false;}),
+    move([bin[0],bin[1],.13+TOOL],.18),
+    move(HOME,.35),
+  ]};
+}
+function control(dt){
+  if(!job&&running&&Math.abs(encV)>.01){
+    const want=t=>order.find(o=>o.color===t.color&&o.shape===t.shape&&o.done+o.claim<o.n);      // task planning
+    const t=tracks.filter(t=>!t.done&&t.n>=4&&t.h!=null&&want(t)).map(t=>[t,predict(t,.77)[0]]).filter(([t,x])=>x>-.13&&x<.13).sort((a,b)=>b[1]-a[1])[0];
+    if(t&&orderDoneAt===null){t[0].done=true;t[0].item=want(t[0]);startJob(t[0]);}
+  }
+  if(!job){valve=false;command(HOME,wristCmd,[0,0,0]);last=[...HOME];return;}
+  const ph=job.list[0];ph.t+=dt;
+  const u=Math.min(1,ph.t/ph.T), p=ph.target(u);
+  if(ph.wrist)wristCmd=ph.wrist(u);
+  const lead=p.map((v,i)=>clamp((v-last[i])/dt,-1.5,1.5));last=p;
+  command(p,wristCmd,lead);
+  if(ph.t>=ph.T){ph.end?.();job.list.shift();if(!job.list.length)job=null;}
+}
+function tick(sec){
+  if(!running&&!calibrating)return;
+  for(let n=Math.round(sec/DT);n>0;n--){
+    if(calibrating){calibControl(DT);}else{control(DT);}
+    beltStep(DT,calibrating?calibBelt:running);
+    suction(DT);movePieces();orderCheck();
+    mj.mj_step(model,data);simT+=DT;readEncoder();
+    if(!calibrating){deliver();if(simT>=detectAt){detectAt=simT+.1;drawRobot();drawPieces();capture();}}
+  }
+}
+// ================= views: 3D and three cameras; tap a thumbnail to swap =================
+const view=(id,name)=>{const d=document.createElement('div');d.className='vw';d.id=id;const t=document.createElement('span');t.className='tag';t.textContent=name;d.append(t);return d;};
+const VIEWS={'3D':$('v3d'),Overhead:view('v-over','Overhead'),Right:view('v-right','Stereo right'),Depth:view('v-depth','Depth'),Side:view('v-side','Side'),Wrist:view('v-wrist','Wrist')}, SLOT={Overhead:'slot1',Right:'slot2',Depth:'slot3',Side:'slot4',Wrist:'slot5'};
+const ctx={};for(const k of ['Overhead','Right','Depth','Side','Wrist']){const c=camera2d(CW/2,CH/2);VIEWS[k].prepend(c);ctx[k]=c.getContext('2d',{willReadFrequently:true});}
+let main_='3D';
+function setMain(name){
+  main_=name;for(const k in SLOT)$(SLOT[k]).append(VIEWS[k]);
+  if(name==='3D')$('slot0').append(VIEWS['3D']);else{$('slot0').append(VIEWS[name]);$(SLOT[name]).append(VIEWS['3D']);}
+  for(const k in SLOT){const el=$(SLOT[k]);el.setAttribute('role','button');el.tabIndex=0;el.setAttribute('aria-label',`Show ${name===k?'3D':k} as the main view`);}
+}
+for(const k in SLOT){const el=$(SLOT[k]);el.onclick=()=>setMain(main_===k?'3D':k);el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click();}};}
+setMain('3D');
+let camAt=0;
+function paintDepth(){
+  if(!depthZ)return;const im=ctx.Depth.createImageData(CW/2,CH/2);
+  for(let i=0;i<depthZ.length;i++){const d=depthZ[i], t=d?clamp((.575-d)/.09,0,1):0;
+    im.data.set(d?[255*clamp(1.6*t-.3,0,1),255*clamp(1.4-Math.abs(2.6*t-1.2),0,1),255*clamp(1-1.8*t,0,1),255]:[0,0,0,255],4*i);}
+  ctx.Depth.putImageData(im,0,0);
+}
+function paintCameras(now){
+  if(now-camAt<200)return;camAt=now;
+  drawRobot();drawPieces();
+  picture(over,ctx.Overhead,CW/2,CH/2,true);
+  const g=ctx.Overhead;g.lineWidth=1.5;g.font='bold 11px system-ui';
+  if(!calibrating)for(const s of seen){g.strokeStyle=g.fillStyle='#fff';g.beginPath();s.pts.forEach((p,i)=>i?g.lineTo(p[0]/2,p[1]/2):g.moveTo(p[0]/2,p[1]/2));g.closePath();g.stroke();
+    g.fillText(`${s.color} ${s.shape} ${Math.round(1000*s.h)} mm`,s.pts[0][0]/2-30,s.pts[0][1]/2-4);}
+  picture(overR,ctx.Right,CW/2,CH/2,true);paintDepth();
+  picture(side,ctx.Side,CW/2,CH/2);
+  placeWristCam();picture(wristCam,ctx.Wrist,CW/2,CH/2);
+}
+
+// ================= 3D view =================
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(2,devicePixelRatio));renderer.shadowMap.enabled=true;
+$('v3d').prepend(renderer.domElement);
+const eye=new THREE.PerspectiveCamera(42,1,.02,10);eye.up.set(0,0,1);
+let yaw=-1.95, pitch=.48, dist=1.5;const look=new THREE.Vector3(-.04,0,.22);
+const placeEye=()=>{eye.position.set(look.x+dist*Math.cos(pitch)*Math.cos(yaw),look.y+dist*Math.cos(pitch)*Math.sin(yaw),look.z+dist*Math.sin(pitch));eye.lookAt(look);};
+function resize(){const w=$('v3d').clientWidth,h=$('v3d').clientHeight;if(w&&h){renderer.setSize(w,h,false);eye.aspect=w/h;eye.fov=w<h?52:38;eye.updateProjectionMatrix();}}
+new ResizeObserver(resize).observe($('v3d'));resize();
+const el=renderer.domElement, down=new Map();
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);down.set(e.pointerId,[e.clientX,e.clientY]);};
+el.onpointermove=e=>{const old=down.get(e.pointerId);if(!old)return;const now=[e.clientX,e.clientY];
+  if(down.size===1){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.08,1.45);}
+  else{const o=[...down].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,3);}
+  down.set(e.pointerId,now);};
+el.onpointerup=el.onpointercancel=e=>down.delete(e.pointerId);
+
+// ================= controls =================
+let speed=1;
+function stats(){
+  const rows=[['Orders completed',count.orders],['Pieces fed',count.made],['Picked (vacuum confirmed)',count.picked],['Correct in tray',count.right],['Wrong in tray',count.wrong],['Dropped on the way',count.dropped],['Failed picks',count.failed],['Needed pieces missed',count.missed],
+    ['Position error (mm)',errN?(errSum/errN).toFixed(1):'–']];
+  $('stats').innerHTML=rows.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
+  const e=k=>cmp_[k].n?(cmp_[k].sum/cmp_[k].n).toFixed(1):'–';
+  $('compare').innerHTML=`<tr><th>Height measurement</th><th>Depth</th><th>Stereo</th></tr>
+    <tr><td>Height error (mm)</td><td>${e('depth')}</td><td>${e('stereo')}</td></tr>
+    <tr><td>Measurements</td><td>${cmp_.depth.n}</td><td>${cmp_.stereo.n}</td></tr>
+    <tr><td>No result</td><td>${cmp_.depth.fail}</td><td>${cmp_.stereo.fail}</td></tr>
+    <tr><td>Picks / failed picks</td><td>${picks.depth.ok} / ${picks.depth.failed}</td><td>${picks.stereo.ok} / ${picks.stereo.failed}</td></tr>`;
+  drawOrder();
+}
+function drawOrder(){
+  $('orderlist').innerHTML=order.length?order.map(o=>`<tr><td>${o.n} ${o.color} ${o.shape}${o.n>1?'s':''}</td><td>${Math.max(0,o.done)} / ${o.n}</td></tr>`).join(''):'<tr><td>Order is empty</td></tr>';
+}
+function editOrder(f){
+  demo=false;
+  pieces.filter(p=>p.state==='binned').forEach(park);f();resetOrder();mj.mj_forward(model,data);drawOrder();
+}
+$('add').onclick=()=>editOrder(()=>{const c=$('oc').value,sh=$('os').value,n=+$('on').value, total=order.reduce((a,o)=>a+o.n,0);
+  if(total+n>6)return say('The tray holds 6 pieces','Clear the order first.');const o=order.find(o=>o.color===c&&o.shape===sh);o?o.n+=n:order.push({n,color:c,shape:sh});status();});
+$('clear').onclick=()=>editOrder(()=>{order=[];});
+$('method').onclick=()=>{method=method==='depth'?'stereo':'depth';$('method').textContent=`Height from: ${method==='depth'?'depth camera':'stereo cameras'}`;tracks.forEach(t=>{t.h=null;});};
+function buttons(){
+  $('run').textContent=running?'Pause':'Start';$('speed').textContent=`Speed ${speed}x`;$('belt').value=Math.round(100*belt);$('beltlabel').textContent=`Belt ${Math.round(100*belt)} cm/s`;
+  for(const id of ['run','speed','belt','cal','scratch'])$(id).disabled=calibrating;
+}
+const status=()=>say(running?'Filling the order':'Paused',calib?'Camera calibrated.':'Camera NOT calibrated: expect missed pieces.');
+$('run').onclick=()=>{running=!running;status();buttons();};
+$('speed').onclick=()=>{speed={1:2,2:.5,.5:1}[speed];buttons();};
+$('belt').oninput=e=>{belt=e.target.value/100;$('beltlabel').textContent=`Belt ${e.target.value} cm/s`;};
+$('cal').onclick=()=>calibrate();
+$('scratch').onclick=()=>{calib=null;running=false;resetPieces();$('caltable').innerHTML='';say('Camera data deleted','Start now to see the errors, or calibrate first.');buttons();};
+$('ctl').onclick=()=>{
+  const open=!document.body.classList.toggle('nc');$('ctl').textContent=open?'Close controls':'Controls';
+  if(demo){demo=false;running=false;status();say('Demo stopped','Press Start to continue.');buttons();}
+  if(open)stats();
+};
+
+// ================= start =================
+let demo=false;
+if(DEMO){calib={...DEMO,pose:new THREE.Matrix4().fromArray(DEMO.pose),right:{...DEMO.right,pose:new THREE.Matrix4().fromArray(DEMO.right.pose)}};demo=true;running=true;}
+drawRobot();status();buttons();stats();$('ctl').disabled=false;
+let lastFrame, statAt=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(lastFrame??now))/1000);lastFrame=now;
+  tick(dt*speed);moveStripes(travel%1.02);drawRobot();drawPieces();placeEye();renderer.render(scene,eye);paintCameras(now);
+  if(now-statAt>500){statAt=now;stats();}
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.sim={advance:tick,calibrate,count:()=>({...count,err:errN?errSum/errN:null,v:encV}),set:o=>{if('running' in o)running=o.running;if('belt' in o){belt=o.belt;resetPieces();}},
+  reset:()=>{resetPieces();},platform,ik,busy:()=>calibrating,title:()=>$('title').textContent,
+  dump:()=>({...calib,pose:calib.pose.toArray(),right:{...calib.right,pose:calib.right.pose.toArray()}}),
+  order:()=>order,cmp:()=>({...cmp_,picks}),method:m=>{method=m;},uncal:()=>{calib=null;},
+  tool,nq:()=>model.nq,tilt:()=>{const b=B.plat;return Math.acos(Math.min(1,data.xmat[9*b+8]))*180/PI;},render:()=>{drawRobot();drawPieces();},dbg:()=>pieces.filter(p=>p.state!='off').map(p=>[p.shape,p.state,...pos(p).map(v=>+v.toFixed(3))])};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));document.body.classList.remove('nc');console.error(err);});
+</script><script src="toolbar.js" data-goal="Fill an order using measured height." data-controls="Tap Controls to show the buttons. Choose quantity, color and shape, then Add to order. Clear order empties it. The slider sets the belt speed. Calibrate camera and Start from scratch control calibration. &quot;Height from&quot; switches between depth camera and stereo."></script>
+</body></html>

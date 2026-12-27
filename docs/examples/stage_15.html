@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage 15 - Find and Open a Cabinet</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#view{flex:1;min-height:0;position:relative}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.panel{padding:8px 10px 14px;max-height:58%;overflow-y:auto;flex:none}
+#title{font-weight:700;margin:8px 0 4px}#about{margin-top:8px;font-size:13px}#about summary{cursor:pointer;font-weight:700;padding:6px 0}#about p,#about ol,#about ul{margin:4px 0}#about ol,#about ul{padding-left:20px}#log{font-size:11px;white-space:pre-wrap;max-height:120px;overflow-y:auto;margin:6px 0;color:#cfd5de}
+table{border-collapse:collapse;font-size:12px;margin-bottom:6px}td,th{border:1px solid #444b55;padding:2px 6px;text-align:right}
+#status,#info{margin:0 0 6px;overflow-wrap:anywhere}
+#info{font-size:12px;color:#aab2bd}
+.row{display:flex;gap:6px}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button:disabled{opacity:.4}
+#move{background:#2f7de1}
+#cams{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:6px}#cams[hidden]{display:none}
+#cams figure{margin:0;min-width:0}
+#cams:empty{display:none}
+#cams canvas{width:100%;display:block;background:#000}
+#cams figcaption{font-size:11px;color:#aab2bd}
+</style></head><body>
+<div id="view"></div>
+<div class="panel">
+<div class="row"><button id="fsm" disabled>Run: state machine</button><button id="hrl" disabled>Run: learned hierarchy</button></div>
+<div class="row" style="margin-top:6px"><button id="train" disabled>Train hierarchy</button><button id="cmp" disabled>Compare</button><button id="new" disabled>New scene</button></div>
+<div class="row" style="margin-top:6px"><button id="tries" disabled>Max attempts</button></div>
+<div class="row" style="margin-top:6px"><button id="camBtn">Show camera</button></div>
+<div id="cams" hidden></div>
+<p id="title">Loading…</p><p id="info"></p><pre id="log"></pre><table id="table"></table>
+<canvas id="chart" width="300" height="90" style="width:100%;height:50px" aria-label="Training score of the high level"></canvas>
+<details id="about"><summary>What this app does</summary>
+<p><b>Goal:</b> find an object, decide whether it is a cabinet, and open its drawer and door.</p>
+<ol>
+<li><b>Look around:</b> the wrist camera sweeps the area in front of the robot.</li>
+<li><b>Check cabinet:</b> the box size must be about 46 x 18 x 19 cm, with a blue and a red handle.</li>
+<li><b>Grasp:</b> the camera locates the handle and inverse kinematics moves the gripper to it.</li>
+<li><b>Pull:</b> straight for the drawer, along an arc for the door. The camera checks the result.</li>
+<li><b>Retry</b> up to the maximum attempts, then finish.</li>
+</ol>
+<p><b>Who chooses the next skill</b></p>
+<ul>
+<li><b>State machine:</b> if-then rules written by hand.</li>
+<li><b>Learned hierarchy:</b> a table learned by reinforcement learning (Q-learning).</li>
+</ul>
+<p><b>Training:</b> 150,000 practice tasks in a simplified model without physics.<br>
+<b>State:</b> object found or not, what is held, what is open, attempts used.<br>
+<b>Choices:</b> look, check, grasp drawer, grasp door, pull, finish.<br>
+<b>Reward:</b> +10 for opening a part, -0.5 per skill, -3 for an impossible choice, -8 for quitting too early.</p>
+<p><b>Not learned:</b> vision and the movements themselves. They are programmed.</p>
+<p><b>Simulated problems:</b> some grasps are deliberately aimed 4 cm off, some parts are stuck, and some scenes hold a plain box.</p>
+</details>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script type="module">
+const STAGE=15;
+const $=id=>document.getElementById(id);
+const say=t=>{$('title').textContent=t;};
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+
+say('Loading OpenCV.js (about 10 MB)…');
+let cv=window.cv;
+if(!cv)throw new Error('OpenCV.js did not load');
+if(!cv.Mat)cv=await new Promise(res=>cv.then(m=>{delete m.then;res(m);}));
+
+
+// ---------- robot and scene ----------
+const H=.3, L1=.4, L2=.4, TOOL=.18;       // shoulder height, link lengths, wrist to grasp point (m)
+const COLORS={red:'.84 .16 .16 1',yellow:'.95 .76 0 1',green:'.16 .62 .23 1',blue:'.11 .37 .84 1'};
+let objects=[];
+function randomObjects(){
+  const kinds=['cube','box','cylinder','sphere'], names=Object.keys(COLORS), out=[];
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const mix=kinds.slice().sort(()=>Math.random()-.5);
+  names.forEach((color,i)=>{
+    let x,y,tries=0;
+    do{const r=rnd(.32,.55),t=rnd(-.75,.75);x=r*Math.cos(t);y=r*Math.sin(t);tries++;}
+    while(tries<300&&out.some(o=>Math.hypot(o.x-x,o.y-y)<.15));
+    const kind=mix[i], s=rnd(.02,.026);
+    const size=kind==='cube'?[s,s,s]:kind==='box'?[rnd(.033,.042),rnd(.017,.022),rnd(.018,.024)]
+      :kind==='cylinder'?[s,rnd(.024,.032)]:[rnd(.023,.028)];
+    out.push({color,kind,size,x,y,yaw:rnd(-PI/2,PI/2)});
+  });
+  return out;
+}
+function defaultObjects(){
+  return [['red',.45,.16,.4],['yellow',.38,-.04,-.3],['green',.46,-.22,.1]]
+    .map(([color,x,y,yaw])=>({color,kind:'cube',size:[.022,.022,.022],x,y,yaw}));
+}
+const halfHeight=o=>o.kind==='sphere'?o.size[0]:o.kind==='cylinder'?o.size[1]:o.size[2];
+function buildXML(){
+  const bodies=objects.map((o,i)=>{
+    const type=o.kind==='cube'?'box':o.kind, roll=o.kind==='sphere'?'condim="6" friction="1.5 .05 .01"':'condim="4" friction="1.5 .05 .001"';
+    return `<body name="obj${i}" pos="${o.x} ${o.y} ${halfHeight(o)+.001}" euler="0 0 ${o.yaw}"><freejoint/>
+<geom type="${type}" size="${o.size.join(' ')}" mass=".05" rgba="${COLORS[o.color]}" ${roll}/></body>`;}).join('');
+  const finger=(name,s)=>`<body name="${name}" pos="0 ${s*.006} .155" gravcomp="1"><joint name="${name}" type="slide" axis="0 ${s} 0" range="0 .04" damping="2" armature=".1"/>
+<geom type="box" contype="3" size=".012 .006 .04" rgba=".2 .2 .22 1" mass=".03" condim="4" friction="1.8 .05 .001" solref=".004 1" solimp=".95 .99 .001" priority="1"/></body>`;
+  return `<mujoco><compiler angle="radian"/>
+<option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+<worldbody>
+<geom type="plane" size="1.2 1.2 .1" rgba=".62 .63 .65 1"/>
+<geom type="cylinder" pos="0 0 .14" size=".07 .14" rgba=".45 .47 .5 1" contype="0" conaffinity="0"/>
+<body pos="0 0 ${H}" gravcomp="1"><joint name="base" axis="0 0 1" damping="3" armature=".05"/>
+ <geom type="sphere" size=".06" rgba=".3 .32 .36 1" mass="1"/>
+ <body gravcomp="1"><joint name="shoulder" axis="0 1 0" damping="3" armature=".05"/>
+  <geom type="capsule" fromto="0 0 0 0 0 ${L1}" size=".035" rgba=".85 .86 .88 1" mass="1"/>
+  <body pos="0 0 ${L1}" gravcomp="1"><joint name="elbow" axis="0 1 0" damping="2" armature=".04"/>
+   <geom type="capsule" fromto="0 0 0 0 0 ${L2}" size=".03" rgba=".75 .77 .8 1" mass=".8"/>
+   <body pos="0 0 ${L2}" gravcomp="1"><joint name="wrist" axis="0 1 0" damping="1" armature=".02"/>
+    <geom type="sphere" size=".035" rgba=".3 .32 .36 1" mass=".2"/>
+    <body gravcomp="1"><joint name="roll" axis="0 0 1" damping=".5" armature=".01"/>
+     <geom type="box" contype="3" pos="0 0 .095" size=".022 .05 .02" rgba=".3 .32 .36 1" mass=".2"/>
+     ${finger('left',1)}${finger('right',-1)}
+</body></body></body></body></body>
+${cabinetXML()}
+</worldbody>
+<actuator>
+<position joint="base" kp="900" kv="60" forcerange="-120 120"/>
+<position joint="shoulder" kp="1500" kv="90" forcerange="-200 200"/>
+<position joint="elbow" kp="900" kv="50" forcerange="-100 100"/>
+<position joint="wrist" kp="300" kv="15" forcerange="-40 40"/>
+<position joint="roll" kp="60" kv="3" forcerange="-10 10"/>
+<position joint="left" kp="300" kv="15" forcerange="-3 3"/>
+<position joint="right" kp="300" kv="15" forcerange="-3 3"/>
+</actuator></mujoco>`;
+}
+
+// ---------- cabinet: a drawer on a slide joint and a door on a hinge ----------
+let cabinet={angle:0,yaw:0,dr:0,isCabinet:true,box:null,stuck:[false,false]};
+const BODY='rgba=".84 .82 .78 1"', PANEL='rgba=".93 .92 .9 1"', METAL='rgba=".45 .46 .5 1"';
+function cabinetXML(){
+  const fixed=(pos,size)=>`<geom type="box" pos="${pos}" size="${size}" ${BODY} contype="0" conaffinity="2"/>`;
+  const panel=(pos,size)=>`<geom type="box" pos="${pos}" size="${size}" ${PANEL} contype="0" conaffinity="2" mass=".2"/>`;
+  const handle=(y,rgba)=>`<geom type="box" pos="-.075 ${y} .14" size=".009 .04 .009" rgba="${rgba}" mass=".03" condim="4" friction="1.5 .05 .001"/>
+<geom type="box" pos="-.0425 ${y+.034} .14" size=".0325 .004 .004" ${METAL} contype="0" conaffinity="0" mass=".005"/>
+<geom type="box" pos="-.0425 ${y-.034} .14" size=".0325 .004 .004" ${METAL} contype="0" conaffinity="0" mass=".005"/>`;
+  const R=.575+cabinet.dr, place=`pos="${R*Math.cos(cabinet.angle)} ${R*Math.sin(cabinet.angle)} 0" euler="0 0 ${cabinet.angle+cabinet.yaw}"`;
+  if(!cabinet.isCabinet){const b=cabinet.box;                      // something else: a plain box, plus unused joints
+    return `<body ${place}><geom type="box" pos=".08 0 ${b.sz}" size="${b.sx} ${b.sy} ${b.sz}" ${BODY} contype="0" conaffinity="2"/>
+<body pos="0 0 -1"><joint name="drawer" type="slide" axis="-1 0 0"/><geom type="sphere" size=".001" mass=".1" contype="0" conaffinity="0"/></body>
+<body pos="0 0 -1"><joint name="door" type="hinge" axis="0 0 -1"/><geom type="sphere" size=".001" mass=".1" contype="0" conaffinity="0"/></body></body>`;}
+  return `<body ${place}>
+${fixed('.085 .0 .184','.074 .23 .006')}${fixed('.085 0 .006','.074 .23 .006')}${fixed('.165 0 .095','.006 .23 .095')}
+${fixed('.085 .226 .095','.074 .006 .095')}${fixed('.085 -.226 .095','.074 .006 .095')}${fixed('.085 0 .095','.074 .006 .095')}
+<body><joint name="drawer" type="slide" axis="-1 0 0" range="0 ${cabinet.stuck[0]?.001:.15}" solreflimit=".004 1" solimplimit=".99 .999 .001" damping="3" frictionloss="${cabinet.stuck[0]?2000:.4}"/>
+ ${panel('0 -.112 .095','.01 .1 .083')}${panel('.07 -.112 .035','.06 .09 .004')}${panel('.07 -.206 .065','.06 .004 .03')}${panel('.07 -.018 .065','.06 .004 .03')}
+ ${handle(-.112,COLORS.blue)}
+</body>
+<body pos="0 .22 0"><joint name="door" type="hinge" axis="0 0 -1" range="0 1.75" damping=".3" frictionloss="${cabinet.stuck[1]?500:.05}"/>
+ ${panel('0 -.108 .095','.01 .106 .083')}
+ ${handle(-.15,COLORS.red)}
+</body></body>`;
+}
+// ---------- inverse kinematics (analytic, gripper pointing down) ----------
+// pose: theta = base angle, r = distance from base, z = grasp point height, roll, grip
+function ik({theta,r,z,roll,grip}){
+  const dz=z+TOOL-H, c=(r*r+dz*dz-L1*L1-L2*L2)/(2*L1*L2);
+  if(Math.abs(c)>1)return null;
+  const q2=Math.acos(c), q1=Math.atan2(r,dz)-Math.atan2(L2*Math.sin(q2),L1+L2*Math.cos(q2));
+  return [theta,q1,q2,PI-q1-q2,roll,grip,grip];
+}
+
+// ---------- three.js ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20252c);
+scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
+const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
+sun.shadow.bias=-.0005;scene.add(sun);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
+const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
+let yaw=-.55,pitch=.65,dist=1.7;
+const look=new THREE.Vector3(.25,0,.12);
+function placeCamera(){
+  const d=dist*Math.max(1,.95/camera.aspect);
+  camera.position.set(look.x+d*Math.cos(pitch)*Math.cos(yaw),look.y+d*Math.cos(pitch)*Math.sin(yaw),look.z+d*Math.sin(pitch));
+  camera.lookAt(look);
+}
+function marker(color,inner,outer){
+  const m=new THREE.Mesh(new THREE.RingGeometry(inner,outer,32),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,depthTest:false}));
+  m.layers.set(1);m.visible=false;m.renderOrder=5;scene.add(m);return m;   // layer 1: hidden from robot cameras
+}
+const selRing=marker(0xffffff,.042,.052), goalRing=marker(0xff3df2,.028,.045);
+
+let model,data,meshes=[];
+function geomMesh(type,size,rgba){
+  let g;
+  if(type===0)g=new THREE.PlaneGeometry(size[0]*2,size[1]*2);
+  else if(type===2)g=new THREE.SphereGeometry(size[0],32,20);
+  else if(type===3){g=new THREE.CapsuleGeometry(size[0],size[1]*2,8,20);g.rotateX(PI/2);}
+  else if(type===5){g=new THREE.CylinderGeometry(size[0],size[0],size[1]*2,32);g.rotateX(PI/2);}
+  else g=new THREE.BoxGeometry(size[0]*2,size[1]*2,size[2]*2);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:new THREE.Color().setRGB(rgba[0],rgba[1],rgba[2],THREE.SRGBColorSpace),roughness:.75}));
+  m.castShadow=type!==0;m.receiveShadow=true;return m;
+}
+function load(){
+  if(data){data.delete();model.delete();}
+  meshes.forEach(m=>{scene.remove(m);m.geometry.dispose();m.material.dispose();});
+  mj.FS.writeFile('/scene.xml',buildXML());
+  model=mj.MjModel.loadFromXML('/scene.xml');data=new mj.MjData(model);
+  meshes=[];
+  for(let i=0;i<model.ngeom;i++){
+    const m=geomMesh(model.geom_type[i],Array.from(model.geom_size.slice(3*i,3*i+3)),Array.from(model.geom_rgba.slice(4*i,4*i+4)));
+    scene.add(m);meshes.push(m);
+  }
+  objects.forEach((o,i)=>{o.geom=model.ngeom-objects.length+i;meshes[o.geom].userData.obj=i;});
+}
+const truePos=i=>Array.from(data.geom_xpos.slice(3*objects[i].geom,3*objects[i].geom+3));
+function trueGrasp(i){                       // exact simulator state (stages 1 and 2, and scoring)
+  const o=objects[i], p=truePos(i), R=data.geom_xmat.slice(9*o.geom,9*o.geom+9), heading=Math.atan2(R[3],R[0]);
+  const narrowY=o.kind==='box'&&o.size[0]>o.size[1];
+  return {x:p[0],y:p[1],height:2*halfHeight(o),axis:heading+(narrowY?PI/2:0),square:o.kind!=='box'};
+}
+function sync(){
+  const M=new THREE.Matrix4();
+  meshes.forEach((m,i)=>{
+    const p=data.geom_xpos, R=data.geom_xmat.slice(9*i,9*i+9);
+    m.position.set(p[3*i],p[3*i+1],p[3*i+2]);
+    M.set(R[0],R[1],R[2],0, R[3],R[4],R[5],0, R[6],R[7],R[8],0, 0,0,0,1);
+    m.quaternion.setFromRotationMatrix(M);
+  });
+  scene.updateMatrixWorld();
+}
+
+
+// ---------- robot cameras (modelled on a RealSense D435 colour stream, depth aligned to colour) ----------
+const CW=424, CH=240, VFOV=42.5;
+const FY=CH/2/Math.tan(VFOV*PI/360), FX=FY;
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});
+sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const depthMat=new THREE.ShaderMaterial({
+  vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float v=clamp(z/4.,0.,.999999);vec3 e=fract(v*vec3(1.,255.,65025.));e-=e.yzz*vec3(1./255.,1./255.,0.);gl_FragColor=vec4(e,1.);}'});
+function canvas(label){
+  const f=document.createElement('figure'), c=document.createElement('canvas'), t=document.createElement('figcaption');
+  c.width=CW;c.height=CH;t.textContent=label;f.append(c,t);$('cams').append(f);
+  return c.getContext('2d',{willReadFrequently:true});
+}
+function rgbd(name,pos,target,up){
+  const cam=new THREE.PerspectiveCamera(VFOV,CW/CH,.05,4);
+  if(pos){cam.position.set(...pos);cam.up.set(...up);cam.lookAt(...target);}
+  return {name,cam,color:canvas(name+' colour'),depthView:canvas(name+' depth'),depth:new Float32Array(CW*CH)};
+}
+const cams=[rgbd('Overhead',[.42,0,.92],[.42,0,0],[1,0,0]), rgbd('Side',[.98,-.55,.6],[.38,0,0],[0,0,1])];
+const gray=document.createElement('canvas');gray.width=CW;gray.height=CH;
+const g2=gray.getContext('2d',{willReadFrequently:true});
+const noise=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function capture(c){
+  c.cam.updateMatrixWorld();
+  const bg=scene.background;
+  sensor.render(scene,c.cam);c.color.drawImage(sensor.domElement,0,0);
+  scene.background=null;scene.overrideMaterial=depthMat;sensor.setClearColor(0x000000,1);
+  sensor.render(scene,c.cam);
+  scene.overrideMaterial=null;scene.background=bg;
+  g2.drawImage(sensor.domElement,0,0);
+  const px=g2.getImageData(0,0,CW,CH).data, view=c.depthView.createImageData(CW,CH);
+  for(let i=0;i<CW*CH;i++){
+    let z=4*(px[4*i]/255+px[4*i+1]/65025+px[4*i+2]/16581375);
+
+    if(z>0){z+=noise()*.003*z*z;if(Math.random()<.01)z=0;}     // assumed noise model: sigma = 3 mm x (z in m)^2, 1% holes
+
+    c.depth[i]=z;
+    const v=z>0?clamp(c.name==='Wrist'?255*(.65-z)/.5:255*(1.2-z)/.55,0,255):0;
+    view.data.set([v,v,v,255],4*i);
+  }
+  c.depthView.putImageData(view,0,0);
+
+  const img=c.color.getImageData(0,0,CW,CH);
+  for(let i=0;i<img.data.length;i+=4){const n=noise()*4;img.data[i]+=n;img.data[i+1]+=n;img.data[i+2]+=n;}
+  c.color.putImageData(img,0,0);
+
+}
+
+
+// ---------- detection (uses only camera images, depth and camera pose) ----------
+const HSV={red:[[0,8],[170,180]],yellow:[[18,35]],green:[[45,85]],blue:[[100,130]]};
+function blobs(c){
+  const src=cv.matFromImageData(c.color.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat();
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const out=[], v=new THREE.Vector3();
+  for(const [color,ranges] of Object.entries(HSV)){
+    const mask=cv.Mat.zeros(CH,CW,cv.CV_8U);
+    for(const [a,b] of ranges){
+      const lo=new cv.Mat(CH,CW,hsv.type(),[a,110,45,0]), hi=new cv.Mat(CH,CW,hsv.type(),[b,255,255,255]), m=new cv.Mat();
+      cv.inRange(hsv,lo,hi,m);cv.bitwise_or(mask,m,mask);lo.delete();hi.delete();m.delete();
+    }
+    const contours=new cv.MatVector(), hier=new cv.Mat();
+    cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+    for(let k=0;k<contours.size();k++){
+      const cnt=contours.get(k);
+      if(cv.contourArea(cnt)>30){
+        const fill=cv.Mat.zeros(CH,CW,cv.CV_8U);
+        cv.drawContours(fill,contours,k,new cv.Scalar(255),-1);
+        const r=cv.boundingRect(cnt), pts=[];
+        for(let y=r.y;y<r.y+r.height;y++)for(let x=r.x;x<r.x+r.width;x++){
+          const i=y*CW+x, z=c.depth[i];
+          if(!z||!fill.data[i]||!mask.data[i])continue;
+          v.set((x+.5-CW/2)*z/FX,-(y+.5-CH/2)*z/FY,-z).applyMatrix4(c.cam.matrixWorld);
+          if(v.z>.01&&v.z<.12)pts.push([v.x,v.y,v.z]);
+        }
+        if(pts.length>20){
+          out.push({color,pts,cam:c.name});
+          c.color.strokeStyle='#fff';c.color.lineWidth=1;c.color.strokeRect(r.x,r.y,r.width,r.height);
+        }
+      }
+      cnt.delete();
+    }
+    mask.delete();contours.delete();hier.delete();
+  }
+  src.delete();rgb.delete();hsv.delete();
+  return out;
+}
+const pct=(a,p)=>a[Math.floor(p*(a.length-1))];
+function measure(color,pts){
+  const zs=pts.map(p=>p[2]).sort((a,b)=>a-b), height=pct(zs,.97);
+  const top=pts.filter(p=>p[2]>height-.006), use=top.length>25?top:pts;
+  let best;                                       // smallest-area rectangle around the top points
+  for(let d=0;d<90;d+=2){
+    const a=d*PI/180, co=Math.cos(a), si=Math.sin(a);
+    const u=use.map(p=>p[0]*co+p[1]*si).sort((m,n)=>m-n), w=use.map(p=>-p[0]*si+p[1]*co).sort((m,n)=>m-n);
+    const U=[pct(u,.01),pct(u,.99)], W=[pct(w,.01),pct(w,.99)], area=(U[1]-U[0])*(W[1]-W[0]);
+    if(!best||area<best.area)best={area,a,U,W,co,si};
+  }
+  const {a,U,W,co,si}=best, um=(U[0]+U[1])/2, wm=(W[0]+W[1])/2, du=U[1]-U[0], dw=W[1]-W[0];
+  return {color,x:um*co-wm*si,y:um*si+wm*co,height,du,dw,axis:du<=dw?a:a+PI/2,square:Math.max(du,dw)<1.25*Math.min(du,dw)};
+}
+let found=[];
+function detect(){
+  sync();
+  const groups=[];
+  for(const c of cams){
+    capture(c);
+    for(const b of blobs(c)){
+      const mid=[0,1].map(k=>b.pts.reduce((s,p)=>s+p[k],0)/b.pts.length);
+      const g=groups.find(g=>g.color===b.color&&Math.hypot(g.mid[0]-mid[0],g.mid[1]-mid[1])<.07);
+      if(g)g.pts.push(...b.pts);else groups.push({color:b.color,mid,pts:b.pts});
+    }
+  }
+  found=groups.map(g=>measure(g.color,g.pts));
+  $('info').textContent='Detected: '+(found.map(f=>`${f.color} (${f.x.toFixed(2)}, ${f.y.toFixed(2)}) ${(100*f.du).toFixed(1)}×${(100*f.dw).toFixed(1)}×${(100*f.height).toFixed(1)} cm`).join(' · ')||'nothing');
+  return found;
+}
+
+
+const wristCam=rgbd('Wrist');
+function attachWrist(){
+  const p=meshes[6].position, q=meshes[6].quaternion;          // gripper palm
+  wristCam.cam.position.copy(p).add(new THREE.Vector3(.085,0,-.04).applyQuaternion(q));
+  wristCam.cam.up.set(1,0,0).applyQuaternion(q);wristCam.cam.lookAt(new THREE.Vector3(0,0,.2).applyQuaternion(q).add(p));
+  wristCam.cam.updateMatrixWorld();
+}
+// ================= Stage 15: find an object, decide if it is a cabinet, try to open it =================
+const PARK={theta:2.9,r:.3,z:.3,roll:0,grip:.022}, OPEN=.022;
+const GOAL={drawer:.13,door:1.4}, COLOR={drawer:'blue',door:'red'}, DOOR_R=.15, DOOR_A=.075;
+const info=$('info');
+let run={roll:null,slipped:false}, scene_=null, known=null, queue=[], done=null, busy=false, maxTries=3;
+const rnd=(a,b)=>a+Math.random()*(b-a);
+function along(name,h,s){
+  const c=Math.cos(h.phi), sn=Math.sin(h.phi);
+  if(name==='drawer')return {x:h.x+s*c,y:h.y+s*sn,z:h.z,phi:h.phi};
+  const hx=h.x-DOOR_A*c+DOOR_R*sn, hy=h.y-DOOR_A*sn-DOOR_R*c;          // hinge position
+  const co=Math.cos(-s), si=Math.sin(-s), dx=h.x-hx, dy=h.y-hy;
+  return {x:hx+co*dx-si*dy,y:hy+si*dx+co*dy,z:h.z,phi:h.phi-s};
+}
+function pose(p,grip){
+  const theta=Math.atan2(p.y,p.x), raw=theta+PI/2-p.phi;
+  run.roll=run.roll===null?wrap(raw,PI):run.roll+wrap(raw-run.roll,PI);
+  return {theta,r:Math.hypot(p.x,p.y),z:p.z,roll:run.roll,grip};
+}
+
+
+const command=p=>{const q=ik(p);if(q)q.forEach((v,i)=>{data.ctrl[i]=v;});};
+const ease=u=>u*u*(3-2*u);
+function joint(from,to,T){let t=0;return dt=>{t+=dt;const e=ease(Math.min(1,t/T)),p={};for(const k in to)p[k]=from[k]+(to[k]-from[k])*e;command(p);return t>T+.4;};}
+function line(a,b,T,grip){let t=0;return dt=>{t+=dt;const e=ease(Math.min(1,t/T));command(pose({x:a.x+(b.x-a.x)*e,y:a.y+(b.y-a.y)*e,z:a.z+(b.z-a.z)*e,phi:a.phi},grip));return t>T+.3;};}
+function fingers(p,to,T){let t=0;return dt=>{t+=dt;const q=pose(p,0);q.grip=clamp(data.ctrl[5]+clamp(to-data.ctrl[5],-.06*dt,.06*dt),0,.04);command(q);return t>T;};}
+function follow(name,h,s,T){let t=0;return dt=>{t+=dt;command(pose(along(name,h,s*ease(Math.min(1,t/T))),0));
+  if(t>.5&&data.qpos[5]<.004){run.slipped=true;return true;}return t>T+.5;};}
+
+
+// ----- skill engine: a skill is a list of movements and camera checks -----
+function exec(steps){return new Promise(res=>{queue=steps;done=res;});}
+function controller(dt){
+  if(!queue.length)return;
+  if(queue[0](dt)){queue.shift();if(!queue.length&&done){const d=done;done=null;d();}}
+}
+function advance(sec){const dt=model.opt.timestep;for(let n=Math.round(sec/dt);n>0;n--){controller(dt);mj.mj_step(model,data);}}
+const once=fn=>()=>{fn();return true;};
+const current=()=>{const q=data.qpos, t=Math.sin(q[1]), u=Math.sin(q[1]+q[2]), r=L1*t+L2*u;
+  return {theta:q[0],r,z:H+L1*Math.cos(q[1])+L2*Math.cos(q[1]+q[2])-TOOL,roll:q[4],grip:data.ctrl[5]};};
+const goJoint=(to,T)=>{let f=null;return dt=>{f=f||joint(current(),to,T);return f(dt);};};
+const lift=()=>{const p=current();return {...p,z:.3,grip:OPEN};};
+
+// ----- wrist camera: points in robot coordinates -----
+function wristPoints(stride,keep){
+  sync();attachWrist();capture(wristCam);
+  const c=wristCam, out=[], v=new THREE.Vector3(), img=c.color.getImageData(0,0,CW,CH).data;
+  for(let y=0;y<CH;y+=stride)for(let x=0;x<CW;x+=stride){
+    const i=y*CW+x, z=c.depth[i];if(!z)continue;
+    v.set((x+.5-CW/2)*z/FX,-(y+.5-CH/2)*z/FY,-z).applyMatrix4(c.cam.matrixWorld);
+    const p=[v.x,v.y,v.z];if(keep(p,img[4*i],img[4*i+1],img[4*i+2]))out.push(p);
+  }
+  return out;
+}
+const isColor={red:(r,g,b)=>r>45&&r>g&&r>b&&(r-Math.min(g,b))/r>.43&&Math.abs(g-b)<.27*(r-Math.min(g,b)),
+  blue:(r,g,b)=>b>45&&b>r&&b>g&&(b-Math.min(r,g))/b>.43&&g-r<.75*(b-r)};
+function fitBar(pts,ref){
+  if(pts.length<60)return null;
+  const zs=pts.map(p=>p[2]).sort((a,b)=>a-b), ztop=pct(zs,.95), top=pts.filter(p=>p[2]>ztop-.006);
+  const use=top.length>40?top:pts, n=use.length;
+  const mx=use.reduce((s,p)=>s+p[0],0)/n, my=use.reduce((s,p)=>s+p[1],0)/n;
+  let xx=0,yy=0,xy=0;for(const p of use){const a=p[0]-mx,b=p[1]-my;xx+=a*a;yy+=b*b;xy+=a*b;}
+  const along_=.5*Math.atan2(2*xy,xx-yy);
+  const phi=ref+wrap(along_+PI/2-ref,PI), co=Math.cos(along_), si=Math.sin(along_);
+  const u=use.map(p=>p[0]*co+p[1]*si).sort((a,b)=>a-b), w=use.map(p=>-p[0]*si+p[1]*co).sort((a,b)=>a-b);
+  const um=(pct(u,.01)+pct(u,.99))/2, wm=(pct(w,.01)+pct(w,.99))/2;
+  return {x:um*co-wm*si,y:um*si+wm*co,z:ztop-.009,phi,length:pct(u,.99)-pct(u,.01)};
+}
+const barAt=(color,ref,near)=>{const f=fitBar(wristPoints(1,(p,r,g,b)=>p[2]>.08&&p[2]<.17&&isColor[color](r,g,b)&&Math.hypot(p[0]-near.x,p[1]-near.y)<.09),ref);
+  return f&&f.length>.035?f:null;};
+const lookPose=(x,y)=>({theta:Math.atan2(y,x),r:clamp(Math.hypot(x,y),.3,.63),z:.36,roll:0,grip:OPEN});
+
+// ----- skill 1: look around -----
+async function scan(){
+  const pts=[];
+  const steps=[];
+  for(const th of[-1.2,-.8,-.4,0,.4,.8,1.2])steps.push(goJoint({theta:th,r:.63,z:.36,roll:0,grip:OPEN},th===-1.2?2.2:.8),
+    once(()=>{for(const p of wristPoints(3,p=>p[2]>.05&&p[2]<.28))pts.push(p);}));
+  await exec(steps);
+  known={pts};
+  return pts.length>150;
+}
+// ----- skill 2: is it a cabinet? size of the box, then a colored handle in front of it -----
+async function inspect(){
+  const zs=known.pts.map(p=>p[2]).sort((a,b)=>a-b), ztop=pct(zs,.97);
+  const top=known.pts.filter(p=>p[2]>ztop-.014), n=top.length;
+  const mx=top.reduce((s,p)=>s+p[0],0)/n, my=top.reduce((s,p)=>s+p[1],0)/n;
+  let xx=0,yy=0,xy=0;for(const p of top){const a=p[0]-mx,b=p[1]-my;xx+=a*a;yy+=b*b;xy+=a*b;}
+  const ang=.5*Math.atan2(2*xy,xx-yy), co=Math.cos(ang), si=Math.sin(ang);
+  const u=top.map(p=>p[0]*co+p[1]*si).sort((a,b)=>a-b), w=top.map(p=>-p[0]*si+p[1]*co).sort((a,b)=>a-b);
+  const L=pct(u,.995)-pct(u,.005), W=pct(w,.995)-pct(w,.005), um=(pct(u,.995)+pct(u,.005))/2, wm=(pct(w,.995)+pct(w,.005))/2;
+  const c={x:um*co-wm*si,y:um*si+wm*co};
+  let nx=-si,ny=co;if(nx*c.x+ny*c.y>0){nx=-nx;ny=-ny;}          // front face looks toward the robot
+  const sizeOK=L>.4&&L<.52&&W>.1&&W<.22&&ztop>.16&&ztop<.22;
+  Object.assign(known,{L,W,H:ztop,ref:Math.atan2(ny,nx),front:{x:c.x+nx*W/2,y:c.y+ny*W/2},handles:{}});
+  let text=`Box: ${(100*L).toFixed(0)} x ${(100*W).toFixed(0)} x ${(100*ztop).toFixed(0)} cm. Size ${sizeOK?'matches':'does not match'} a cabinet`;
+  if(sizeOK){
+    const at={x:known.front.x+nx*.055,y:known.front.y+ny*.055};
+    await exec([goJoint(lookPose(at.x,at.y),1.4),once(()=>{
+      for(const part of['drawer','door']){
+        const t={x:-ny,y:nx};let best=null;
+        for(const off of[-.11,.07,.11,-.07,0]){const f=barAt(COLOR[part],known.ref,{x:at.x+t.x*off,y:at.y+t.y*off});if(f&&(!best||f.length>best.length))best=f;}
+        if(best)known.handles[part]=best;
+      }
+    })]);
+  }
+  const found=Object.keys(known.handles);
+  info.textContent=`${text}. Handles seen: ${found.length?found.map(p=>`${COLOR[p]} (${p})`).join(', '):'none'}.`;
+  return sizeOK&&found.length===2;
+}
+// ----- skill 3: grasp a handle -----
+async function grasp(part){
+  const h0=known.handles[part];let h=h0;
+  await exec([goJoint(lookPose(h0.x,h0.y),1.4),once(()=>{h=barAt(COLOR[part],h0.phi,h0)||h0;})]);
+  // simulated disturbance: some grasps are aimed 4 cm off, so that retries happen
+  if(scene_.miss[part].shift())h={...h,x:h.x+.04*Math.cos(h.phi),y:h.y+.04*Math.sin(h.phi)};
+  run.roll=null;run.slipped=false;
+  const above={...h,z:h.z+.1};
+  await exec([goJoint(pose(above,OPEN),1),line(above,h,1.2,OPEN),dt=>(h.f=h.f||fingers(h,0,1))(dt)]);
+  if(data.qpos[5]<.004){await exec([fingers(h,OPEN,.5),line(h,above,1,OPEN)]);return false;}
+  known.held={part,h};return true;
+}
+// ----- skill 4: pull, release, and check with the camera -----
+async function pull(){
+  const {part,h}=known.held;known.held=null;
+  const end=along(part,h,GOAL[part]);
+  run.slipped=false;
+  await exec([follow(part,h,GOAL[part],part==='drawer'?3:4.5)]);
+  const stop=run.slipped?pose({...current(),phi:h.phi},0):null;
+  const at=run.slipped?{x:current().r*Math.cos(current().theta),y:current().r*Math.sin(current().theta),z:h.z,phi:h.phi}:end;
+  run.roll=run.roll??0;
+  await exec([fingers(at,OPEN,.6),line(at,{...at,z:h.z+.1},1,OPEN)]);
+  let seen=null;
+  await exec([goJoint(lookPose(end.x,end.y),1.2),once(()=>{seen=barAt(COLOR[part],end.phi,end);})]);
+  const moved=seen&&(part==='drawer'?(seen.x-h.x)*Math.cos(h.phi)+(seen.y-h.y)*Math.sin(h.phi):-wrap(seen.phi-h.phi,2*PI));
+  return !!seen&&moved>.8*GOAL[part];
+}
+const park=()=>exec([goJoint(lift(),.6),goJoint({...PARK},1.8)]);
+
+// ================= high level: which skill comes next =================
+const SKILLS=['Look around','Check: cabinet?','Grasp drawer','Grasp door','Pull','Finish'];
+const start_=()=>({obj:0,hold:0,open:[0,0],tries:[0,0]});       // obj: 0 unknown, 1 something found, 2 cabinet, 3 not a cabinet
+const key=s=>[s.obj,s.hold,s.open[0],s.open[1],s.tries[0],s.tries[1]].join('');
+const describe=s=>`${['nothing found yet','object found','it is a cabinet','not a cabinet'][s.obj]}${s.hold?`, holding the ${s.hold===1?'drawer':'door'}`:''}${s.obj===2?`, drawer ${s.open[0]?'open':`closed (${s.tries[0]}/${maxTries})`}, door ${s.open[1]?'open':`closed (${s.tries[1]}/${maxTries})`}`:''}`;
+const valid=(s,a)=>a===0?s.obj===0:a===1?s.obj===1:a===2||a===3?s.obj===2&&!s.hold&&!s.open[a-2]&&s.tries[a-2]<maxTries:a===4?!!s.hold:true;
+const workLeft=s=>s.obj<2||s.hold||(s.obj===2&&[0,1].some(i=>!s.open[i]&&s.tries[i]<maxTries));
+function reward(s,a,result){if(!valid(s,a))return -3;if(a===5)return workLeft(s)?-8:0;return -.5+(a===4&&result?10:0);}
+function update(s,a,result){                                    // the new situation after a skill
+  const n={...s,open:[...s.open],tries:[...s.tries]};
+  if(!valid(s,a))return n;
+  if(a===0)n.obj=result?1:0;
+  if(a===1)n.obj=result?2:3;
+  if(a===2||a===3){n.tries[a-2]++;n.hold=result?a-1:0;}
+  if(a===4){if(result)n.open[s.hold-1]=1;n.hold=0;}
+  return n;
+}
+// state machine: rules written by hand
+function machine(s){
+  if(s.obj===0)return 0;
+  if(s.obj===1)return 1;
+  if(s.hold)return 4;
+  if(s.obj===2)for(const i of[0,1])if(!s.open[i]&&s.tries[i]<maxTries)return 2+i;
+  return 5;
+}
+// learned hierarchy: tabular Q-learning. Practice uses a model of the skills (success chances), not the physics
+let Q=null;
+const qRow=(T,k)=>T[k]||(T[k]=new Array(6).fill(0));
+const best=row=>row.indexOf(Math.max(...row));
+const sampleScene=()=>({cabinet:Math.random()<.75,stuck:[Math.random()<.15,Math.random()<.15]});
+function outcome(s,a,w){
+  if(a===0)return true;
+  if(a===1)return w.cabinet;
+  if(a===2||a===3)return Math.random()<.7;
+  if(a===4)return !w.stuck[s.hold-1];
+  return false;
+}
+function episode(choose,learn){
+  const w=sampleScene();let s=start_(),total=0;
+  for(let k=0;k<30;k++){
+    const a=choose(s), res=valid(s,a)&&outcome(s,a,w), r=reward(s,a,res), n=update(s,a,res);
+    total+=r;
+    if(learn)learn(s,a,r,a===5?null:n);
+    if(a===5)break;
+    s=n;
+  }
+  return {total,opened:s.open[0]+s.open[1],possible:w.cabinet?w.stuck.filter(x=>!x).length:0};
+}
+const policyOf=T=>s=>{const row=T[key(s)];return row?best(row):5;};
+function evaluate(choose,n=3000){let t=0,o=0,p=0;for(let i=0;i<n;i++){const e=episode(choose);t+=e.total;o+=e.opened;p+=e.possible;}return {score:t/n,opened:100*o/Math.max(1,p)};}
+async function train(){
+  if(busy)return;busy=true;buttons();
+  try{
+  const T={}, N=150000, curve=[];
+  for(let i=0;i<N;i++){
+    const eps=Math.max(.05,.5*(1-i/(N*.7))), alpha=Math.max(.01,.2*(1-i/N));
+    episode(s=>Math.random()<eps?Math.floor(Math.random()*6):best(qRow(T,key(s))),
+      (s,a,r,n)=>{const row=qRow(T,key(s));row[a]+=alpha*(r+(n?Math.max(...qRow(T,key(n))):0)-row[a]);});
+    if(i%3000===0){curve.push(evaluate(policyOf(T),200).score);plot(curve);$('title').textContent=`Training the high level: ${Math.round(100*i/N)}%`;await new Promise(requestAnimationFrame);}
+  }
+  Q=T;const e=evaluate(policyOf(Q));
+  $('title').textContent=`Trained. Opens ${e.opened.toFixed(0)}% of the openable parts in practice.`;
+  }catch(err){$('title').textContent='Training failed: '+(err?.message||err);console.error(err);}
+  busy=false;buttons();
+}
+function compareModel(){
+  const rows=[['Untrained (all zeros)',evaluate(()=>0)],['State machine',evaluate(machine)]];if(Q)rows.push(['Learned hierarchy',evaluate(policyOf(Q))]);
+  $('table').innerHTML='<tr><th>3000 practice scenes</th><th>Openable parts opened</th><th>Score</th></tr>'+rows.map(([n,e])=>`<tr><td>${n}</td><td>${e.opened.toFixed(0)}%</td><td>${e.score.toFixed(1)}</td></tr>`).join('');
+  return rows;
+}
+const chart=$('chart').getContext('2d');
+function plot(c){const w=300,h=90;chart.clearRect(0,0,w,h);if(c.length<2)return;const lo=Math.min(...c),hi=Math.max(...c);
+  chart.strokeStyle='#59a9ff';chart.lineWidth=2;chart.beginPath();c.forEach((v,i)=>{const x=i/(c.length-1)*w,y=h-5-(v-lo)/(hi-lo||1)*(h-10);i?chart.lineTo(x,y):chart.moveTo(x,y);});chart.stroke();}
+
+// ================= scenes and running =================
+function newScene(o={}){
+  const angle=o.angle??rnd(-.7,.7), cab=o.cabinet??Math.random()<.75;
+  const stuck=o.stuck??(cab&&Math.random()<.25?(Math.random()<.5?[true,false]:[false,true]):[false,false]);
+  const miss=part=>Array.from({length:9},()=>o.noMiss?false:Math.random()<.3);
+  scene_={angle,cab,stuck,missPlan:{drawer:miss(),door:miss()},yaw:rnd(-.06,.06),dr:rnd(-.01,.01),
+    box:{sx:rnd(.07,.1),sy:rnd(.08,.12),sz:rnd(.05,.07)}};
+  restore();
+}
+function restore(){
+  cabinet={angle:scene_.angle,yaw:scene_.yaw,dr:scene_.dr,isCabinet:scene_.cab,box:scene_.box,stuck:scene_.stuck};
+  scene_.miss={drawer:[...scene_.missPlan.drawer],door:[...scene_.missPlan.door]};
+  load();queue=[];done=null;known=null;run={roll:null,slipped:false};
+  const q=ik(PARK);q.forEach((v,i)=>{data.ctrl[i]=v;data.qpos[i]=v;});mj.mj_forward(model,data);sync();
+  $('log').textContent='';info.textContent='';$('title').textContent='New scene. The robot does not know where the object is.';
+}
+let history_=[];
+async function runRobot(kind){
+  if(busy)return null;
+  if(kind==='learned'&&!Q){await train();if(!Q)return null;}          // train first if needed
+  busy=true;buttons();restore();
+  const choose=kind==='machine'?machine:policyOf(Q);
+  let s=start_();history_=[];
+  const log=$('log');
+  for(let k=0;k<20;k++){
+    const a=choose(s);history_.push(SKILLS[a]);
+    log.textContent+=`${k+1}. ${describe(s)} → ${SKILLS[a]}\n`;log.scrollTop=log.scrollHeight;
+    $('title').textContent=`${kind==='machine'?'State machine':'Learned hierarchy'}: ${SKILLS[a]}`;
+    if(a===5)break;
+    if(!valid(s,a)){log.textContent+='   (not possible here)\n';break;}
+    const res=a===0?await scan():a===1?await inspect():a===2?await grasp('drawer'):a===3?await grasp('door'):await pull();
+    log.textContent+=`   result: ${a===1?(res?'cabinet':'not a cabinet'):res?'success':'failed'}\n`;log.scrollTop=log.scrollHeight;
+    s=update(s,a,res);
+  }
+  await park();
+  const truth=[data.qpos[7]>.8*GOAL.drawer,data.qpos[8]>.8*GOAL.door];
+  const out={state:s,truth,skills:history_,cabinet:scene_.cab,stuck:scene_.stuck};
+  $('title').textContent=s.obj===3?'Finished: this is not a cabinet.':`Finished. Drawer ${truth[0]?'open':'closed'}, door ${truth[1]?'open':'closed'} (simulator).`;
+  busy=false;buttons();return out;
+}
+function buttons(){
+  for(const id of['fsm','hrl','train','new','tries','cmp'])$(id).disabled=busy;
+  $('hrl').disabled=busy;$('tries').textContent=`Max attempts per handle: ${maxTries} (tap to change)`;
+}
+$('fsm').onclick=()=>runRobot('machine');$('hrl').onclick=()=>runRobot('learned');$('train').onclick=train;$('cmp').onclick=compareModel;
+$('new').onclick=()=>newScene();$('tries').onclick=()=>{maxTries=maxTries%3+1;Q=null;$('table').innerHTML='';$('title').textContent='Attempts changed: train the hierarchy again.';buttons();};
+$('camBtn').onclick=()=>{const show=$('cams').hidden;$('cams').hidden=!show;$('camBtn').textContent=show?'Hide camera':'Show camera';};
+selRing.visible=false;goalRing.visible=false;
+[...$('cams').children].forEach(f=>{if(!f.contains(wristCam.color.canvas)&&!f.contains(wristCam.depthView.canvas))f.hidden=true;});
+newScene({cabinet:true,stuck:[false,false]});buttons();
+yaw=-2.3;pitch=.8;dist=1.6;look.set(.35,0,.1);
+const el=renderer.domElement, down=new Map();
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);down.set(e.pointerId,[e.clientX,e.clientY]);};
+el.onpointermove=e=>{
+  const old=down.get(e.pointerId);if(!old)return;const now=[e.clientX,e.clientY];
+  if(down.size===1){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.1,1.5);}
+  else{const o=[...down].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,4);}
+  down.set(e.pointerId,now);
+};
+el.onpointerup=el.onpointercancel=e=>down.delete(e.pointerId);
+function resize(){const w=$('view').clientWidth,h=$('view').clientHeight;if(w&&h){renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}}
+new ResizeObserver(resize).observe($('view'));resize();
+let last, liveAt=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(last??now))/1000);last=now;advance(dt);sync();
+  if(!$('cams').hidden&&now-liveAt>200){liveAt=now;attachWrist();capture(wristCam);}
+  placeCamera();renderer.render(scene,camera);requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.sim={newScene,run:runRobot,train,compareModel,advance,busy:()=>busy,known:()=>known,scene:()=>scene_,title:()=>$('title').textContent,log:()=>$('log').textContent,
+  fast:async(kind,o)=>{if(o)newScene(o);let out=null,fin=false;runRobot(kind).then(v=>{out=v;fin=true;});for(let i=0;i<4000&&!fin;i++){advance(.2);await 0;await 0;await 0;}return out;}};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));console.error(err);});
+</script><script src="toolbar.js" data-goal="Find a cabinet and open it." data-controls="Run: state machine uses written rules. Train hierarchy, then Run: learned hierarchy. Compare runs both. New scene changes the scene."></script>
+</body></html>
