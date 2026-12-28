@@ -51,10 +51,13 @@ const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three
 const ENGINE=(()=>{let v=new URLSearchParams(location.search).get('engine');try{v=v||localStorage.getItem('st-engine')}catch(e){}return v==='filament'?'filament':'three';})();
 if(ENGINE==='filament')await FilBackend.load();
 const newRenderer=o=>ENGINE==='filament'?new FilBackend.Renderer(THREE,o):new THREE.WebGLRenderer(o);
-{const b=document.createElement('button');b.id='engine';b.textContent='Engine: '+(ENGINE==='filament'?'Filament':'Three.js');
- b.style.cssText='position:fixed;z-index:50;right:8px;top:8px;width:auto;min-height:0;padding:7px 10px;font:600 12px system-ui;border-radius:8px;border:1px solid #ffffff33;background:#14171cdd;color:#fff';
- b.onclick=()=>{const n=ENGINE==='filament'?'three':'filament';try{localStorage.setItem('st-engine',n)}catch(e){}const u=new URL(location.href);u.searchParams.set('engine',n);location.href=u;};
- document.body.appendChild(b);}
+{const g=document.createElement('div');g.id='engine';g.setAttribute('role','group');g.setAttribute('aria-label','3D engine');
+ g.style.cssText='position:fixed;z-index:50;right:8px;top:8px;display:flex;align-items:center;gap:2px;padding:2px 2px 2px 8px;font:600 11px system-ui;border-radius:8px;border:1px solid #ffffff33;background:#14171cdd;color:#fff';
+ g.append('3D engine');
+ for(const [k,name] of [['three','Three.js'],['filament','Filament']]){const b=document.createElement('button');b.type='button';b.dataset.e=k;b.textContent=name;b.setAttribute('aria-pressed',k===ENGINE);
+  b.style.cssText='width:auto;min-height:0;margin:0;padding:5px 7px;font:inherit;border:0;border-radius:6px;color:#fff;background:'+(k===ENGINE?'#2f6fed':'transparent');
+  b.onclick=()=>{if(k===ENGINE)return;try{localStorage.setItem('st-engine',k)}catch(e){}const u=new URL(location.href);u.searchParams.set('engine',k);location.href=u;};g.append(b);}
+ document.body.appendChild(g);}
 window.ENGINE=ENGINE;
 const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
 const mj=await loadMujoco();
