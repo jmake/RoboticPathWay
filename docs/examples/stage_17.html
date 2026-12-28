@@ -59,11 +59,26 @@ check('at least 2 pieces reach the right place',c.right>=2,c.right+' right, '+c.
  const p=document.createElement('p');p.textContent=(bad?bad+' test(s) failed':'All tests passed')+' in '+s+' s';out.append(p);e.target.disabled=false;};
 </script>
 <!--/selftest-->
+<!--unit-->
+<div id="unit"><p><b>Unit tests:</b> <button type="button" id="ut-run">Run unit tests</button></p><div id="ut-out"></div></div>
+<script>
+document.getElementById('ut-run').onclick=()=>{const out=document.getElementById('ut-out');if(!window.unit){out.textContent='The simulation is still loading';return;}
+ const near=(a,b)=>typeof b==='number'?Math.abs(a-b)<=1e-3*(1+Math.abs(b)):b&&typeof b==='object'?!!a&&Object.keys(b).every(k=>near(a[k],b[k])):a===b;
+ const res=window.unit().map(([name,got,exp])=>{let g;try{g=got();}catch(e){g='error: '+e.message;}return {name,ok:near(g??null,exp),got:g,exp};});
+ window.unitresult=res;out.textContent='';for(const r of res){const p=document.createElement('p');p.textContent=(r.ok?'PASS ':'FAIL ')+r.name+(r.ok?'':' (got '+JSON.stringify(r.got)+', expected '+JSON.stringify(r.exp)+')');out.append(p);}
+ const p=document.createElement('p');p.textContent=res.filter(r=>r.ok).length+' of '+res.length+' passed';out.append(p);};
+</script>
+<!--/unit-->
+
+
+
+
 </details>
 </div>
 </div>
 <div id="thumbs"><div class="slot" id="slot1"></div><div class="slot" id="slot2"></div><div class="slot" id="slot3"></div><button id="ctl" disabled>Controls</button></div>
 <script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script src="../fil/filback.js"></script>
 <script type="module">
 const $=id=>document.getElementById(id);
 const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
@@ -95,6 +110,15 @@ const HOME=[0,0,.2], PICK_Z=PIECE_TOP+TOOL, HOVER_Z=PICK_Z+.05, PLACE_Z=.035+TOO
 async function main(){
 say('Loading MuJoCo and Three.js (about 12 MB)…');
 const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+// ---- rendering engine: one engine draws everything (3D view and robot cameras)
+const ENGINE=(()=>{let v=new URLSearchParams(location.search).get('engine');try{v=v||localStorage.getItem('st-engine')}catch(e){}return v==='filament'?'filament':'three';})();
+if(ENGINE==='filament')await FilBackend.load();
+const newRenderer=o=>ENGINE==='filament'?new FilBackend.Renderer(THREE,o):new THREE.WebGLRenderer(o);
+{const b=document.createElement('button');b.id='engine';b.textContent='Engine: '+(ENGINE==='filament'?'Filament':'Three.js');
+ b.style.cssText='position:fixed;z-index:50;right:8px;top:8px;width:auto;min-height:0;padding:7px 10px;font:600 12px system-ui;border-radius:8px;border:1px solid #ffffff33;background:#14171cdd;color:#fff';
+ b.onclick=()=>{const n=ENGINE==='filament'?'three':'filament';try{localStorage.setItem('st-engine',n)}catch(e){}const u=new URL(location.href);u.searchParams.set('engine',n);location.href=u;};
+ document.body.appendChild(b);}
+window.ENGINE=ENGINE;
 const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
 const mj=await loadMujoco();
 say('Loading OpenCV.js (about 10 MB)…');
@@ -186,7 +210,7 @@ function drawRobot(){
 
 // ================= cameras =================
 const CW=640, CH=360, FY=CH/2/Math.tan(42*PI/360);
-const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const sensor=newRenderer({antialias:false,preserveDrawingBuffer:true});sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
 const CV_FLIP=new THREE.Matrix4().makeScale(1,-1,-1);
 const camera2d=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;};
 function makeCam(pos,at,up,fov=42){const c=new THREE.PerspectiveCamera(fov,CW/CH,.02,4);c.position.set(...pos);c.up.set(...up);c.lookAt(...at);c.updateMatrixWorld();return c;}
@@ -358,7 +382,7 @@ function detect(){
   for(const b of blobs(150)){
     if(b.edge)continue;
     const world=b.pts.map(p=>rayToPlane(p[0],p[1],PIECE_TOP,m)), k=classify(world);
-    if(Math.abs(k.c[1])>.12)continue;
+    if(Math.abs(k.c[1])>.12||k.c[0]>-.18)continue;   // reading zone: further on, the robot hides part of a piece
     seen.push({x:k.c[0],y:k.c[1],shape:k.shape,angle:k.angle,pts:b.pts});
   }
   if(!running)return;
@@ -466,7 +490,7 @@ function paintCameras(now){
 }
 
 // ================= 3D view =================
-const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(2,devicePixelRatio));renderer.shadowMap.enabled=true;
+const renderer=newRenderer({antialias:true});renderer.setPixelRatio(Math.min(2,devicePixelRatio));renderer.shadowMap.enabled=true;
 $('v3d').prepend(renderer.domElement);
 const eye=new THREE.PerspectiveCamera(42,1,.02,10);eye.up.set(0,0,1);
 let yaw=-1.95, pitch=.48, dist=1.5;const look=new THREE.Vector3(-.04,0,.22);
@@ -488,7 +512,7 @@ const ROD_S=.02;
 const CAMERA_EXPOSURE=.62;                             // like a real camera: set so that bright surfaces keep their color
 const EXTRA=1, AID=2;eye.layers.enable(EXTRA);eye.layers.enable(AID);for(const c of [over,side,wristCam])c.layers.enable(EXTRA);
 for(const r of [renderer,sensor]){r.toneMapping=THREE.ACESFilmicToneMapping;r.toneMappingExposure=1.05;r.shadowMap.type=THREE.PCFSoftShadowMap;}
-const makeEnv=r=>{                                   // a small studio with light panels, for reflections
+const makeEnv=r=>{if(ENGINE==='filament')return null;                                   // a small studio with light panels, for reflections
   const s=new THREE.Scene(), panel=(w,h,c,k,p)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(k),side:THREE.DoubleSide}));m.position.set(...p);m.lookAt(0,0,0);s.add(m);};
   s.add(new THREE.Mesh(new THREE.BoxGeometry(10,10,10),new THREE.MeshBasicMaterial({color:0x2a2f38,side:THREE.BackSide})));
   panel(4,4,0xffffff,3,[0,0,4.8]);panel(2,4,0xcfe0ff,2,[-4.8,1,1]);panel(2,3,0xffe6c4,1.6,[4,-3,1.5]);panel(6,1,0xffffff,1,[0,4.8,.5]);
@@ -729,6 +753,14 @@ function frame(now){
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+window.unit=()=>[
+ ["inverse kinematics: center pose",()=>ik(0,0,.2),[0.44735, 0.44735, 0.44735]],
+ ["inverse kinematics: unreachable point",()=>ik(2,0,.2),null],
+ ["shape: square",()=>classify(((n,r)=>{const v=[...Array(n)].map((_,i)=>[r*Math.cos(2*Math.PI*i/n),r*Math.sin(2*Math.PI*i/n)]),p=[];v.forEach((a,i)=>{const b=v[(i+1)%n];for(let k=0;k<10;k++)p.push([a[0]+(b[0]-a[0])*k/10,a[1]+(b[1]-a[1])*k/10]);});return p;})(4,.018)),{"shape": "square", "angle": 0, "circ": 0.7854, "c": [0, 0]}],
+ ["shape: triangle",()=>classify(((n,r)=>{const v=[...Array(n)].map((_,i)=>[r*Math.cos(2*Math.PI*i/n),r*Math.sin(2*Math.PI*i/n)]),p=[];v.forEach((a,i)=>{const b=v[(i+1)%n];for(let k=0;k<10;k++)p.push([a[0]+(b[0]-a[0])*k/10,a[1]+(b[1]-a[1])*k/10]);});return p;})(3,.018)),{"shape": "triangle", "angle": 0, "circ": 0.60475, "c": [0, 0]}],
+ ["shape: circle",()=>classify(((n,r)=>{const v=[...Array(n)].map((_,i)=>[r*Math.cos(2*Math.PI*i/n),r*Math.sin(2*Math.PI*i/n)]),p=[];v.forEach((a,i)=>{const b=v[(i+1)%n];for(let k=0;k<10;k++)p.push([a[0]+(b[0]-a[0])*k/10,a[1]+(b[1]-a[1])*k/10]);});return p;})(40,.018)),{"shape": "circle", "angle": 0, "circ": 0.9982, "c": [0, 0]}],
+ ["lens distortion removal",()=>undistort(.2,.1,.1),[0.19901, 0.09951]],
+ ["camera pixel to belt position (stored calibration)",()=>rayToPlane(320,240,0,{...DEMO,pose:new THREE.Matrix4().fromArray(DEMO.pose)}),[-0.36667, -0.08414]]];
 window.sim={advance:tick,calibrate,count:()=>({...count,err:errN?errSum/errN:null,v:speedEst}),set:o=>{if('running' in o)running=o.running;if('belt' in o){belt=o.belt;resetPieces();}},
   reset:()=>{resetPieces();},platform,ik,busy:()=>calibrating,title:()=>$('title').textContent,
   dump:()=>({...calib,pose:calib.pose.toArray()}),uncal:()=>{calib=null;},

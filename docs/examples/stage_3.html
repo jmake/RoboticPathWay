@@ -33,6 +33,7 @@ button:disabled{opacity:.4}
 </div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script src="../fil/filback.js"></script>
 <script type="module">
 const STAGE=3;
 const $=id=>document.getElementById(id);
@@ -43,6 +44,15 @@ const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
 async function main(){
 say('Loading MuJoCo and Three.js (about 12 MB)…');
 const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+// ---- rendering engine: one engine draws everything (3D view and robot cameras)
+const ENGINE=(()=>{let v=new URLSearchParams(location.search).get('engine');try{v=v||localStorage.getItem('st-engine')}catch(e){}return v==='filament'?'filament':'three';})();
+if(ENGINE==='filament')await FilBackend.load();
+const newRenderer=o=>ENGINE==='filament'?new FilBackend.Renderer(THREE,o):new THREE.WebGLRenderer(o);
+{const b=document.createElement('button');b.id='engine';b.textContent='Engine: '+(ENGINE==='filament'?'Filament':'Three.js');
+ b.style.cssText='position:fixed;z-index:50;right:8px;top:8px;width:auto;min-height:0;padding:7px 10px;font:600 12px system-ui;border-radius:8px;border:1px solid #ffffff33;background:#14171cdd;color:#fff';
+ b.onclick=()=>{const n=ENGINE==='filament'?'three':'filament';try{localStorage.setItem('st-engine',n)}catch(e){}const u=new URL(location.href);u.searchParams.set('engine',n);location.href=u;};
+ document.body.appendChild(b);}
+window.ENGINE=ENGINE;
 const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
 const mj=await loadMujoco();
 
@@ -128,7 +138,7 @@ scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
 const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
 sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
 sun.shadow.bias=-.0005;scene.add(sun);
-const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+const renderer=newRenderer({antialias:true});renderer.shadowMap.enabled=true;
 renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
 const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
 let yaw=-.55,pitch=.65,dist=1.7;
@@ -188,7 +198,7 @@ function sync(){
 // ---------- robot cameras (modelled on a RealSense D435 color stream, depth aligned to color) ----------
 const CW=424, CH=240, VFOV=42.5;
 const FY=CH/2/Math.tan(VFOV*PI/360), FX=FY;
-const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});
+const sensor=newRenderer({antialias:false,preserveDrawingBuffer:true});
 sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
 const depthMat=new THREE.ShaderMaterial({
   vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.);z=-m.z;gl_Position=projectionMatrix*m;}',
@@ -443,7 +453,7 @@ requestAnimationFrame(frame);
 {
 const CAMERA_EXPOSURE=.62, EXTRA=2, AID=3;
 const rawMain=renderer.render.bind(renderer), rawSensor=typeof sensor!=='undefined'?sensor.render.bind(sensor):null;
-const makeEnv=r=>{const s=new THREE.Scene(), panel=(w,h,c,k,p)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(k),side:THREE.DoubleSide}));m.position.set(...p);m.lookAt(0,0,0);s.add(m);};
+const makeEnv=r=>{if(ENGINE==='filament')return null;const s=new THREE.Scene(), panel=(w,h,c,k,p)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(k),side:THREE.DoubleSide}));m.position.set(...p);m.lookAt(0,0,0);s.add(m);};
   s.add(new THREE.Mesh(new THREE.BoxGeometry(10,10,10),new THREE.MeshBasicMaterial({color:0x2d2d2f,side:THREE.BackSide})));
   panel(4,4,0xffffff,3,[0,0,4.8]);panel(2,4,0xeef0f4,2,[-4.8,1,1]);panel(2,3,0xffe6c4,1.6,[4,-3,1.5]);panel(6,1,0xffffff,1,[0,4.8,.5]);
   const g=new THREE.PMREMGenerator(r), t=g.fromScene(s,.04).texture;g.dispose();return t;};
@@ -620,6 +630,11 @@ if(typeof look!=='undefined'&&typeof dist!=='undefined'){look.x-=.1;look.z+=.1;d
 if(typeof cams!=='undefined'&&Array.isArray(cams)&&typeof capture==='function')requestAnimationFrame(()=>cams.forEach(c=>{if(c.cam)capture(c);}));   // first pictures already with this scene
 window.lookReady=true;
 }
+window.unit=()=>[
+ ["inverse kinematics: reachable pose",()=>ik({theta:.3,r:.4,z:.1,roll:0,grip:0}),[0.3, 0.57428, 2.09295, 0.47436, 0, 0, 0]],
+ ["inverse kinematics: unreachable point",()=>ik({theta:0,r:2,z:.1,roll:0,grip:0}),null],
+ ["reach limit",()=>[inReach(.4,0),inReach(.9,0)],[true, false]],
+ ["size and position of a 5 x 3 cm box",()=>measure('red',((w,h,f)=>{const p=[];for(let i=-20;i<=20;i++)for(let j=-20;j<=20;j++){const x=i*w/40,y=j*h/40;if(!f||f(x,y))p.push([.4+x,y,.05]);}return p;})(.05,.03)),{"color": "red", "x": 0.4, "y": 0, "height": 0.05, "du": 0.05, "dw": 0.03, "axis": 1.5708, "square": false}]];
 window.sim={advance,move,reset,
   select:i=>{selected=i;},goal:(x,y)=>{goal={x,y};},
   busy:()=>!!(queue.length||step),status:()=>$('status').textContent,
@@ -650,6 +665,18 @@ check('cameras find every object',hit===sim.count(),hit+' of '+sim.count());chec
  const p=document.createElement('p');p.textContent=(bad?bad+' test(s) failed':'All tests passed')+' in '+s+' s';out.append(p);e.target.disabled=false;};
 </script>
 <!--/selftest-->
+<!--unit-->
+<div id="unit"><p><b>Unit tests:</b> <button type="button" id="ut-run">Run unit tests</button></p><div id="ut-out"></div></div>
+<script>
+document.getElementById('ut-run').onclick=()=>{const out=document.getElementById('ut-out');if(!window.unit){out.textContent='The simulation is still loading';return;}
+ const near=(a,b)=>typeof b==='number'?Math.abs(a-b)<=1e-3*(1+Math.abs(b)):b&&typeof b==='object'?!!a&&Object.keys(b).every(k=>near(a[k],b[k])):a===b;
+ const res=window.unit().map(([name,got,exp])=>{let g;try{g=got();}catch(e){g='error: '+e.message;}return {name,ok:near(g??null,exp),got:g,exp};});
+ window.unitresult=res;out.textContent='';for(const r of res){const p=document.createElement('p');p.textContent=(r.ok?'PASS ':'FAIL ')+r.name+(r.ok?'':' (got '+JSON.stringify(r.got)+', expected '+JSON.stringify(r.exp)+')');out.append(p);}
+ const p=document.createElement('p');p.textContent=res.filter(r=>r.ok).length+' of '+res.length+' passed';out.append(p);};
+</script>
+<!--/unit-->
+
+
 </details>
 <!--/stbox-->
 <footer class="by" style="flex:none;text-align:center;font:11px/1.6 system-ui,sans-serif;color:#8a93a0;padding:2px 0">By SpicyTech</footer>
