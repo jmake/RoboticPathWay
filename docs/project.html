@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Final project</title><link rel="stylesheet" href="course.css"></head><body><main>
+<p><a href="index.html">← Contents</a></p><h1>Final project: a faster belt</h1>
+<p><b>Goal:</b> with example 19 and a 16 cm/s belt, complete at least <b>5 orders</b> and miss at most <b>3 needed pieces</b>.</p>
+<ol><li>Wait until the scene below appears, then tap Controls.</li><li>Tap Start from scratch, then Calibrate camera. Wait until it finishes.</li><li>Move the belt slider to 16 cm/s, then tap Start.</li><li>When "Orders completed" reaches 5, tap Check my result.</li></ol>
+<iframe id="sim" title="Example 19" src="examples/stage_19.html"></iframe>
+<p><button id="check">Check my result</button><button id="restart">Restart</button></p><p id="verdict" role="status"></p>
+<p class="s">The check reads the counts from the simulation. It needs the course to be opened through a web server.</p>
+<h2>Explain your result</h2><p>Why does a faster belt make picking harder?</p><textarea rows="3" data-key="why" aria-label="Your explanation"></textarea>
+<details><summary>Compare</summary><p>The robot needs the same time for each pick, but each piece stays within reach for a shorter time. In my test (120 simulated seconds at 16 cm/s): 7 orders, 1 needed piece missed.</p></details>
+<p><button id="done"></button></p><nav><a href="module-7.html">← Module 7</a><a href="index.html">Contents</a><span></span></nav>
+</main><script src="help.js"></script><script src="course.js"></script><script>project()</script></body></html>

@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage 2 - MuJoCo Pick and Place</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#view{flex:1;min-height:0;position:relative}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.panel{padding:8px 10px 14px}
+#status,#info{margin:0 0 6px;overflow-wrap:anywhere}
+#info{font-size:12px;color:#aab2bd}
+.row{display:flex;gap:6px}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button:disabled{opacity:.4}
+#move{background:#2f7de1}
+#cams{display:flex;gap:4px;overflow-x:auto;margin-bottom:6px}
+#cams figure{margin:0;flex:0 0 46%;max-width:240px}
+#cams:empty{display:none}
+#cams canvas{width:100%;display:block;background:#000}
+#cams figcaption{font-size:11px;color:#aab2bd}
+</style></head><body>
+<div id="view"></div>
+<div class="panel">
+<div id="cams"></div>
+<p id="status">Loading…</p>
+<p id="info"></p>
+<div class="row">
+<button id="move" disabled>Move</button>
+<button id="reset" disabled>Reset</button>
+
+</div>
+</div>
+
+<script type="module">
+const STAGE=2;
+const $=id=>document.getElementById(id);
+const say=t=>{$('status').textContent=t;};
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+
+
+// ---------- robot and scene ----------
+const H=.3, L1=.4, L2=.4, TOOL=.18;       // shoulder height, link lengths, wrist to grasp point (m)
+const COLORS={red:'.84 .16 .16 1',yellow:'.95 .76 0 1',green:'.16 .62 .23 1',blue:'.11 .37 .84 1'};
+let objects=[];
+function randomObjects(){
+  const kinds=['cube','box','cylinder','sphere'], names=Object.keys(COLORS), out=[];
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const mix=kinds.slice().sort(()=>Math.random()-.5);
+  names.forEach((color,i)=>{
+    let x,y,tries=0;
+    do{const r=rnd(.32,.55),t=rnd(-.75,.75);x=r*Math.cos(t);y=r*Math.sin(t);tries++;}
+    while(tries<300&&out.some(o=>Math.hypot(o.x-x,o.y-y)<.15));
+    const kind=mix[i], s=rnd(.02,.026);
+    const size=kind==='cube'?[s,s,s]:kind==='box'?[rnd(.033,.042),rnd(.017,.022),rnd(.018,.024)]
+      :kind==='cylinder'?[s,rnd(.024,.032)]:[rnd(.023,.028)];
+    out.push({color,kind,size,x,y,yaw:rnd(-PI/2,PI/2)});
+  });
+  return out;
+}
+function defaultObjects(){
+  return [['red',.45,.16,.4],['yellow',.38,-.04,-.3],['green',.46,-.22,.1]]
+    .map(([color,x,y,yaw])=>({color,kind:'cube',size:[.022,.022,.022],x,y,yaw}));
+}
+const halfHeight=o=>o.kind==='sphere'?o.size[0]:o.kind==='cylinder'?o.size[1]:o.size[2];
+function buildXML(){
+  const bodies=objects.map((o,i)=>{
+    const type=o.kind==='cube'?'box':o.kind, roll=o.kind==='sphere'?'condim="6" friction="1.5 .05 .01"':'condim="4" friction="1.5 .05 .001"';
+    return `<body name="obj${i}" pos="${o.x} ${o.y} ${halfHeight(o)+.001}" euler="0 0 ${o.yaw}"><freejoint/>
+<geom type="${type}" size="${o.size.join(' ')}" mass=".05" rgba="${COLORS[o.color]}" ${roll}/></body>`;}).join('');
+  const finger=(name,s)=>`<body name="${name}" pos="0 ${s*.006} .155" gravcomp="1"><joint name="${name}" type="slide" axis="0 ${s} 0" range="0 .04" damping="2" armature=".1"/>
+<geom type="box" size=".012 .006 .04" rgba=".2 .2 .22 1" mass=".03" condim="4" friction="1.8 .05 .001" solref=".004 1" solimp=".95 .99 .001" priority="1"/></body>`;
+  return `<mujoco><compiler angle="radian"/>
+<option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+<worldbody>
+<geom type="plane" size="1.2 1.2 .1" rgba=".62 .63 .65 1"/>
+<geom type="cylinder" pos="0 0 .14" size=".07 .14" rgba=".45 .47 .5 1" contype="0" conaffinity="0"/>
+<body pos="0 0 ${H}" gravcomp="1"><joint name="base" axis="0 0 1" damping="3" armature=".05"/>
+ <geom type="sphere" size=".06" rgba=".3 .32 .36 1" mass="1"/>
+ <body gravcomp="1"><joint name="shoulder" axis="0 1 0" damping="3" armature=".05"/>
+  <geom type="capsule" fromto="0 0 0 0 0 ${L1}" size=".035" rgba=".85 .86 .88 1" mass="1"/>
+  <body pos="0 0 ${L1}" gravcomp="1"><joint name="elbow" axis="0 1 0" damping="2" armature=".04"/>
+   <geom type="capsule" fromto="0 0 0 0 0 ${L2}" size=".03" rgba=".75 .77 .8 1" mass=".8"/>
+   <body pos="0 0 ${L2}" gravcomp="1"><joint name="wrist" axis="0 1 0" damping="1" armature=".02"/>
+    <geom type="sphere" size=".035" rgba=".3 .32 .36 1" mass=".2"/>
+    <body gravcomp="1"><joint name="roll" axis="0 0 1" damping=".5" armature=".01"/>
+     <geom type="box" pos="0 0 .095" size=".022 .05 .02" rgba=".3 .32 .36 1" mass=".2"/>
+     ${finger('left',1)}${finger('right',-1)}
+</body></body></body></body></body>
+${bodies}
+</worldbody>
+<actuator>
+<position joint="base" kp="900" kv="60" forcerange="-120 120"/>
+<position joint="shoulder" kp="1500" kv="90" forcerange="-200 200"/>
+<position joint="elbow" kp="900" kv="50" forcerange="-100 100"/>
+<position joint="wrist" kp="300" kv="15" forcerange="-40 40"/>
+<position joint="roll" kp="60" kv="3" forcerange="-10 10"/>
+<position joint="left" kp="300" kv="15" forcerange="-3 3"/>
+<position joint="right" kp="300" kv="15" forcerange="-3 3"/>
+</actuator></mujoco>`;
+}
+
+// ---------- inverse kinematics (analytic, gripper pointing down) ----------
+// pose: theta = base angle, r = distance from base, z = grasp point height, roll, grip
+function ik({theta,r,z,roll,grip}){
+  const dz=z+TOOL-H, c=(r*r+dz*dz-L1*L1-L2*L2)/(2*L1*L2);
+  if(Math.abs(c)>1)return null;
+  const q2=Math.acos(c), q1=Math.atan2(r,dz)-Math.atan2(L2*Math.sin(q2),L1+L2*Math.cos(q2));
+  return [theta,q1,q2,PI-q1-q2,roll,grip,grip];
+}
+
+// ---------- three.js ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20252c);
+scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
+const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
+sun.shadow.bias=-.0005;scene.add(sun);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
+const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
+let yaw=-.55,pitch=.65,dist=1.7;
+const look=new THREE.Vector3(.25,0,.12);
+function placeCamera(){
+  const d=dist*Math.max(1,.95/camera.aspect);
+  camera.position.set(look.x+d*Math.cos(pitch)*Math.cos(yaw),look.y+d*Math.cos(pitch)*Math.sin(yaw),look.z+d*Math.sin(pitch));
+  camera.lookAt(look);
+}
+function marker(color,inner,outer){
+  const m=new THREE.Mesh(new THREE.RingGeometry(inner,outer,32),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,depthTest:false}));
+  m.layers.set(1);m.visible=false;m.renderOrder=5;scene.add(m);return m;   // layer 1: hidden from robot cameras
+}
+const selRing=marker(0xffffff,.042,.052), goalRing=marker(0xff3df2,.028,.045);
+
+let model,data,meshes=[];
+function geomMesh(type,size,rgba){
+  let g;
+  if(type===0)g=new THREE.PlaneGeometry(size[0]*2,size[1]*2);
+  else if(type===2)g=new THREE.SphereGeometry(size[0],32,20);
+  else if(type===3){g=new THREE.CapsuleGeometry(size[0],size[1]*2,8,20);g.rotateX(PI/2);}
+  else if(type===5){g=new THREE.CylinderGeometry(size[0],size[0],size[1]*2,32);g.rotateX(PI/2);}
+  else g=new THREE.BoxGeometry(size[0]*2,size[1]*2,size[2]*2);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:new THREE.Color().setRGB(rgba[0],rgba[1],rgba[2],THREE.SRGBColorSpace),roughness:.75}));
+  m.castShadow=type!==0;m.receiveShadow=true;return m;
+}
+function load(){
+  if(data){data.delete();model.delete();}
+  meshes.forEach(m=>{scene.remove(m);m.geometry.dispose();m.material.dispose();});
+  mj.FS.writeFile('/scene.xml',buildXML());
+  model=mj.MjModel.loadFromXML('/scene.xml');data=new mj.MjData(model);
+  meshes=[];
+  for(let i=0;i<model.ngeom;i++){
+    const m=geomMesh(model.geom_type[i],Array.from(model.geom_size.slice(3*i,3*i+3)),Array.from(model.geom_rgba.slice(4*i,4*i+4)));
+    scene.add(m);meshes.push(m);
+  }
+  objects.forEach((o,i)=>{o.geom=model.ngeom-objects.length+i;meshes[o.geom].userData.obj=i;});
+}
+const truePos=i=>Array.from(data.geom_xpos.slice(3*objects[i].geom,3*objects[i].geom+3));
+function trueGrasp(i){                       // exact simulator state (stages 1 and 2, and scoring)
+  const o=objects[i], p=truePos(i), R=data.geom_xmat.slice(9*o.geom,9*o.geom+9), heading=Math.atan2(R[3],R[0]);
+  const narrowY=o.kind==='box'&&o.size[0]>o.size[1];
+  return {x:p[0],y:p[1],height:2*halfHeight(o),axis:heading+(narrowY?PI/2:0),square:o.kind!=='box'};
+}
+function sync(){
+  const M=new THREE.Matrix4();
+  meshes.forEach((m,i)=>{
+    const p=data.geom_xpos, R=data.geom_xmat.slice(9*i,9*i+9);
+    m.position.set(p[3*i],p[3*i+1],p[3*i+2]);
+    M.set(R[0],R[1],R[2],0, R[3],R[4],R[5],0, R[6],R[7],R[8],0, 0,0,0,1);
+    m.quaternion.setFromRotationMatrix(M);
+  });
+  scene.updateMatrixWorld();
+}
+
+
+// ---------- robot cameras (modelled on a RealSense D435 color stream, depth aligned to color) ----------
+const CW=424, CH=240, VFOV=42.5;
+const FY=CH/2/Math.tan(VFOV*PI/360), FX=FY;
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});
+sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const depthMat=new THREE.ShaderMaterial({
+  vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float v=clamp(z/4.,0.,.999999);vec3 e=fract(v*vec3(1.,255.,65025.));e-=e.yzz*vec3(1./255.,1./255.,0.);gl_FragColor=vec4(e,1.);}'});
+function canvas(label){
+  const f=document.createElement('figure'), c=document.createElement('canvas'), t=document.createElement('figcaption');
+  c.width=CW;c.height=CH;t.textContent=label+' (swipe for more)';f.append(c,t);$('cams').append(f);
+  return c.getContext('2d',{willReadFrequently:true});
+}
+function rgbd(name,pos,target,up){
+  const cam=new THREE.PerspectiveCamera(VFOV,CW/CH,.05,4);
+  if(pos){cam.position.set(...pos);cam.up.set(...up);cam.lookAt(...target);}
+  return {name,cam,color:canvas(name+' color'),depthView:canvas(name+' depth'),depth:new Float32Array(CW*CH)};
+}
+const cams=[rgbd('Overhead',[.42,0,.92],[.42,0,0],[1,0,0]), rgbd('Side',[.98,-.55,.6],[.38,0,0],[0,0,1])];
+const gray=document.createElement('canvas');gray.width=CW;gray.height=CH;
+const g2=gray.getContext('2d',{willReadFrequently:true});
+const noise=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function capture(c){
+  c.cam.updateMatrixWorld();
+  const bg=scene.background;
+  sensor.render(scene,c.cam);c.color.drawImage(sensor.domElement,0,0);
+  scene.background=null;scene.overrideMaterial=depthMat;sensor.setClearColor(0x000000,1);
+  sensor.render(scene,c.cam);
+  scene.overrideMaterial=null;scene.background=bg;
+  g2.drawImage(sensor.domElement,0,0);
+  const px=g2.getImageData(0,0,CW,CH).data, view=c.depthView.createImageData(CW,CH);
+  for(let i=0;i<CW*CH;i++){
+    let z=4*(px[4*i]/255+px[4*i+1]/65025+px[4*i+2]/16581375);
+
+    c.depth[i]=z;
+    const v=z>0?clamp(255*(1.2-z)/.55,0,255):0;
+    view.data.set([v,v,v,255],4*i);
+  }
+  c.depthView.putImageData(view,0,0);
+
+}
+
+
+
+
+// ---------- task ----------
+const PARK={theta:2.9,r:.3,z:.3,roll:0,grip:.04}, SAFE=.2;
+let pose={...PARK}, queue=[], step=null, selected=-1, pick=null, goal=null, score={ok:0,n:0}, autoLeft=0, nextTrial=false;
+function start(){
+  pose={...PARK};queue=[];step=null;selected=-1;pick=null;goal=null;
+  const q=ik(pose);q.forEach((v,i)=>{data.ctrl[i]=v;});
+  for(let i=0;i<7;i++)data.qpos[i]=q[i];
+  mj.mj_forward(model,data);
+  selRing.visible=goalRing.visible=false;$('move').disabled=true;
+}
+const inReach=(x,y)=>{const r=Math.hypot(x,y);return r>=.25&&r<=.62&&x>.1&&Math.abs(y)<.45;};
+function plan(target,dest){
+  const th=Math.atan2(target.y,target.x), r=Math.hypot(target.x,target.y);
+  const th2=Math.atan2(dest.y,dest.x), r2=Math.hypot(dest.x,dest.y);
+  const rollFor=t=>{const period=target.square?PI/2:PI;return wrap(t+PI/2-target.axis,period);};
+  const z=Math.max(target.height/2,.022), roll=rollFor(th);
+  const above={theta:th,r,z:SAFE,roll,grip:.04};
+  queue=[above];
+
+  queue.push({...above,z},{...above,z,grip:0,wait:1},{...above,grip:0},
+    {theta:th2,r:r2,z:SAFE,roll,grip:0},{theta:th2,r:r2,z:z+.004,roll,grip:0},
+    {theta:th2,r:r2,z:z+.004,roll,grip:.04,wait:.9},{theta:th2,r:r2,z:SAFE,roll,grip:.04},{...PARK},
+    {call:()=>finish(dest),wait:.8});
+}
+function finish(dest){
+  queue.push({call:()=>{
+    const p=truePos(pick), err=Math.hypot(p[0]-dest.x,p[1]-dest.y), ok=err<.03&&p[2]<.07;
+    score.n++;if(ok)score.ok++;
+    say(`${ok?'Placed':'Failed'}: ${objects[pick].color} is ${(100*err).toFixed(1)} cm from the target. Success ${score.ok}/${score.n}.`);
+    selRing.visible=goalRing.visible=false;selected=-1;pick=null;goal=null;
+
+  }});
+}
+function move(){
+  if(queue.length||step||selected<0||!goal)return false;
+  let target;
+  if(STAGE<3){pick=selected;target=trueGrasp(pick);}
+
+  if(!inReach(target.x,target.y)){say('That object is out of reach.');return false;}
+  say(`Moving the ${objects[pick].color} ${objects[pick].kind}…`);
+  $('move').disabled=true;plan(target,goal);return true;
+}
+function controller(dt){
+  if(!step){
+    if(!queue.length)return;
+    const next=queue.shift();
+    if(next.call){next.call();if(next.wait)step={t:0,T:next.wait,from:{...pose},to:{...pose}};return;}
+    const d=Math.max(Math.abs(wrap(next.theta-pose.theta))/1.4,Math.hypot(next.r-pose.r,next.z-pose.z)/.25,Math.abs(next.roll-pose.roll)/2);
+    step={t:0,T:next.wait||Math.max(.5,1.5*d),from:{...pose},to:next};
+  }
+  step.t+=dt;
+  const s=Math.min(1,step.t/step.T), e=s*s*(3-2*s), {from,to}=step;
+  for(const k of['theta','r','z','roll'])pose[k]=from[k]+(to[k]-from[k])*e;
+  pose.grip+=clamp(to.grip-pose.grip,-.06*dt,.06*dt);       // close the gripper gently
+  const q=ik(pose);if(q)q.forEach((v,i)=>{data.ctrl[i]=v;});
+  const settled=q&&q.slice(0,5).every((v,i)=>Math.abs(v-data.qpos[i])<.008);
+  if(s>=1&&step.t>step.T+.15&&(settled||step.t>step.T+1.5))step=null;
+}
+function advance(seconds){
+  const dt=model.opt.timestep;
+  for(let n=Math.round(seconds/dt);n>0;n--){
+
+    controller(dt);mj.mj_step(model,data);
+  }
+}
+function reset(){
+
+  if(STAGE<4)objects=defaultObjects();
+  load();start();sync();autoLeft=0;nextTrial=false;
+
+  cams.forEach(capture);
+
+  $('info').textContent='';say('1. Tap an object. 2. Tap the floor for the destination. 3. Press Move.');
+}
+
+
+// ---------- touch and click ----------
+const ray=new THREE.Raycaster();ray.layers.set(0);
+function tap(x,y){
+  if(queue.length||step)return;
+  const b=renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((x-b.left)/b.width*2-1,-(y-b.top)/b.height*2+1),camera);
+  const hit=ray.intersectObjects(meshes,false)[0];if(!hit)return;
+  const i=hit.object.userData.obj;
+  if(i!==undefined){selected=i;say(`Selected the ${objects[i].color} ${objects[i].kind}. Now tap the floor.`);}
+  else if(hit.object===meshes[0]){
+    const p=hit.point;
+    if(!inReach(p.x,p.y)){say('That spot is out of reach. Tap closer to the front of the robot.');return;}
+    if(objects.some((o,k)=>k!==selected&&Math.hypot(truePos(k)[0]-p.x,truePos(k)[1]-p.y)<.09)){say('Too close to another object.');return;}
+    goal={x:p.x,y:p.y};goalRing.position.set(p.x,p.y,.003);goalRing.visible=true;
+    say(selected<0?'Destination set. Now tap an object.':'Ready. Press Move.');
+  }
+  $('move').disabled=selected<0||!goal;
+}
+const el=renderer.domElement, fingers=new Map();let moved=0,downAt=0,multi=false;
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);if(!fingers.size){moved=0;downAt=performance.now();multi=false;}fingers.set(e.pointerId,[e.clientX,e.clientY]);if(fingers.size>1)multi=true;};
+el.onpointermove=e=>{
+  const old=fingers.get(e.pointerId);if(!old)return;
+  const now=[e.clientX,e.clientY];moved+=Math.hypot(now[0]-old[0],now[1]-old[1]);
+  if(fingers.size===1&&moved>8){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.1,1.5);}
+  else if(fingers.size===2){const o=[...fingers].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,4);}
+  fingers.set(e.pointerId,now);
+};
+el.onpointerup=e=>{if(fingers.delete(e.pointerId)&&!fingers.size&&!multi&&moved<=8&&performance.now()-downAt<600)tap(e.clientX,e.clientY);};
+el.onpointercancel=e=>fingers.delete(e.pointerId);
+el.onwheel=e=>{e.preventDefault();dist=clamp(dist*(1+e.deltaY*.001),.7,4);};
+
+$('move').onclick=move;$('reset').onclick=reset;
+reset();
+$('reset').disabled=false;
+
+
+function resize(){
+  const w=$('view').clientWidth,h=$('view').clientHeight;
+  if(w&&h){renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}
+}
+new ResizeObserver(resize).observe($('view'));resize();
+let last,frames=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(last??now))/1000);last=now;
+  advance(dt);sync();
+  if(selected>=0){const p=truePos(selected);selRing.position.set(p[0],p[1],.004);selRing.visible=true;}
+
+  if(STAGE===2&&++frames%20===0)cams.forEach(capture);
+
+  placeCamera();renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// hooks for testing from the browser console
+window.sim={advance,move,reset,
+  select:i=>{selected=i;},goal:(x,y)=>{goal={x,y};},
+  busy:()=>!!(queue.length||step),status:()=>$('status').textContent,
+  count:()=>objects.length,pos:truePos,truth:trueGrasp,score:()=>score,
+  screen:(x,y,z)=>{const v=new THREE.Vector3(x,y,z).project(camera),b=el.getBoundingClientRect();return [b.left+(v.x+1)/2*b.width,b.top+(1-v.y)/2*b.height];},
+
+
+};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));console.error(err);});
+</script></body></html>
