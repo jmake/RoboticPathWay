@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stage 1 - MuJoCo Pick and Place</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#view{flex:1;min-height:0;position:relative}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.panel{padding:8px 10px 14px}
+#status,#info{margin:0 0 6px;overflow-wrap:anywhere}
+#info{font-size:12px;color:#aab2bd}
+.row{display:flex;gap:6px}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button:disabled{opacity:.4}
+#move{background:#2f7de1}
+#cams{display:flex;gap:4px;overflow-x:auto;margin-bottom:6px}
+#cams figure{margin:0;flex:0 0 46%;max-width:240px}
+#cams:empty{display:none}
+#cams canvas{width:100%;display:block;background:#000}
+#cams figcaption{font-size:11px;color:#aab2bd}
+</style><style>#selftest{font:13px system-ui,sans-serif;color:#e8edf4}#selftest button{font:inherit;padding:6px 12px}
+#stbox{position:fixed;left:6px;top:6px;z-index:99;max-width:min(92vw,420px);max-height:80vh;overflow:auto;background:#151a22ee;color:#e8edf4;border:1px solid #3a4250;border-radius:8px;padding:4px 8px;font:13px system-ui,sans-serif}</style></head><body>
+<div id="view"></div>
+<div class="panel">
+<div id="cams"></div>
+<p id="status">Loading…</p>
+<p id="info"></p>
+<div class="row">
+<button id="move" disabled>Move</button>
+<button id="reset" disabled>Reset</button>
+
+</div>
+</div>
+
+<script type="module">
+const STAGE=1;
+const $=id=>document.getElementById(id);
+const say=t=>{$('status').textContent=t;};
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+
+
+// ---------- robot and scene ----------
+const H=.3, L1=.4, L2=.4, TOOL=.18;       // shoulder height, link lengths, wrist to grasp point (m)
+const COLORS={red:'.84 .16 .16 1',yellow:'.95 .76 0 1',green:'.16 .62 .23 1',blue:'.11 .37 .84 1'};
+let objects=[];
+function randomObjects(){
+  const kinds=['cube','box','cylinder','sphere'], names=Object.keys(COLORS), out=[];
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const mix=kinds.slice().sort(()=>Math.random()-.5);
+  names.forEach((color,i)=>{
+    let x,y,tries=0;
+    do{const r=rnd(.32,.55),t=rnd(-.75,.75);x=r*Math.cos(t);y=r*Math.sin(t);tries++;}
+    while(tries<300&&out.some(o=>Math.hypot(o.x-x,o.y-y)<.15));
+    const kind=mix[i], s=rnd(.02,.026);
+    const size=kind==='cube'?[s,s,s]:kind==='box'?[rnd(.033,.042),rnd(.017,.022),rnd(.018,.024)]
+      :kind==='cylinder'?[s,rnd(.024,.032)]:[rnd(.023,.028)];
+    out.push({color,kind,size,x,y,yaw:rnd(-PI/2,PI/2)});
+  });
+  return out;
+}
+function defaultObjects(){
+  return [['red',.45,.16,.4],['yellow',.38,-.04,-.3],['green',.46,-.22,.1]]
+    .map(([color,x,y,yaw])=>({color,kind:'cube',size:[.022,.022,.022],x,y,yaw}));
+}
+const halfHeight=o=>o.kind==='sphere'?o.size[0]:o.kind==='cylinder'?o.size[1]:o.size[2];
+function buildXML(){
+  const bodies=objects.map((o,i)=>{
+    const type=o.kind==='cube'?'box':o.kind, roll=o.kind==='sphere'?'condim="6" friction="1.5 .05 .01"':'condim="4" friction="1.5 .05 .001"';
+    return `<body name="obj${i}" pos="${o.x} ${o.y} ${halfHeight(o)+.001}" euler="0 0 ${o.yaw}"><freejoint/>
+<geom type="${type}" size="${o.size.join(' ')}" mass=".05" rgba="${COLORS[o.color]}" ${roll}/></body>`;}).join('');
+  const finger=(name,s)=>`<body name="${name}" pos="0 ${s*.006} .155" gravcomp="1"><joint name="${name}" type="slide" axis="0 ${s} 0" range="0 .04" damping="2" armature=".1"/>
+<geom type="box" size=".012 .006 .04" rgba=".2 .2 .22 1" mass=".03" condim="4" friction="1.8 .05 .001" solref=".004 1" solimp=".95 .99 .001" priority="1"/></body>`;
+  return `<mujoco><compiler angle="radian"/>
+<option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+<worldbody>
+<geom type="plane" size="1.2 1.2 .1" rgba=".62 .63 .65 1"/>
+<geom type="cylinder" pos="0 0 .14" size=".07 .14" rgba=".45 .47 .5 1" contype="0" conaffinity="0"/>
+<body pos="0 0 ${H}" gravcomp="1"><joint name="base" axis="0 0 1" damping="3" armature=".05"/>
+ <geom type="sphere" size=".06" rgba=".3 .32 .36 1" mass="1"/>
+ <body gravcomp="1"><joint name="shoulder" axis="0 1 0" damping="3" armature=".05"/>
+  <geom type="capsule" fromto="0 0 0 0 0 ${L1}" size=".035" rgba=".85 .86 .88 1" mass="1"/>
+  <body pos="0 0 ${L1}" gravcomp="1"><joint name="elbow" axis="0 1 0" damping="2" armature=".04"/>
+   <geom type="capsule" fromto="0 0 0 0 0 ${L2}" size=".03" rgba=".75 .77 .8 1" mass=".8"/>
+   <body pos="0 0 ${L2}" gravcomp="1"><joint name="wrist" axis="0 1 0" damping="1" armature=".02"/>
+    <geom type="sphere" size=".035" rgba=".3 .32 .36 1" mass=".2"/>
+    <body gravcomp="1"><joint name="roll" axis="0 0 1" damping=".5" armature=".01"/>
+     <geom type="box" pos="0 0 .095" size=".022 .05 .02" rgba=".3 .32 .36 1" mass=".2"/>
+     ${finger('left',1)}${finger('right',-1)}
+</body></body></body></body></body>
+${bodies}
+</worldbody>
+<actuator>
+<position joint="base" kp="900" kv="60" forcerange="-120 120"/>
+<position joint="shoulder" kp="1500" kv="90" forcerange="-200 200"/>
+<position joint="elbow" kp="900" kv="50" forcerange="-100 100"/>
+<position joint="wrist" kp="300" kv="15" forcerange="-40 40"/>
+<position joint="roll" kp="60" kv="3" forcerange="-10 10"/>
+<position joint="left" kp="300" kv="15" forcerange="-3 3"/>
+<position joint="right" kp="300" kv="15" forcerange="-3 3"/>
+</actuator></mujoco>`;
+}
+
+// ---------- inverse kinematics (analytic, gripper pointing down) ----------
+// pose: theta = base angle, r = distance from base, z = grasp point height, roll, grip
+function ik({theta,r,z,roll,grip}){
+  const dz=z+TOOL-H, c=(r*r+dz*dz-L1*L1-L2*L2)/(2*L1*L2);
+  if(Math.abs(c)>1)return null;
+  const q2=Math.acos(c), q1=Math.atan2(r,dz)-Math.atan2(L2*Math.sin(q2),L1+L2*Math.cos(q2));
+  return [theta,q1,q2,PI-q1-q2,roll,grip,grip];
+}
+
+// ---------- three.js ----------
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20252c);
+scene.add(new THREE.HemisphereLight(0xffffff,0x555560,1.6));
+const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(.6,-.5,1.6);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:4});
+sun.shadow.bias=-.0005;scene.add(sun);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.shadowMap.enabled=true;
+renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));$('view').appendChild(renderer.domElement);
+const camera=new THREE.PerspectiveCamera(45,1,.02,20);camera.up.set(0,0,1);camera.layers.enable(1);
+let yaw=-.55,pitch=.65,dist=1.7;
+const look=new THREE.Vector3(.25,0,.12);
+function placeCamera(){
+  const d=dist*Math.max(1,.95/camera.aspect);
+  camera.position.set(look.x+d*Math.cos(pitch)*Math.cos(yaw),look.y+d*Math.cos(pitch)*Math.sin(yaw),look.z+d*Math.sin(pitch));
+  camera.lookAt(look);
+}
+function marker(color,inner,outer){
+  const m=new THREE.Mesh(new THREE.RingGeometry(inner,outer,32),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,depthTest:false}));
+  m.layers.set(1);m.visible=false;m.renderOrder=5;scene.add(m);return m;   // layer 1: hidden from robot cameras
+}
+const selRing=marker(0xffffff,.042,.052), goalRing=marker(0xff3df2,.028,.045);
+
+let model,data,meshes=[];
+function geomMesh(type,size,rgba){
+  let g;
+  if(type===0)g=new THREE.PlaneGeometry(size[0]*2,size[1]*2);
+  else if(type===2)g=new THREE.SphereGeometry(size[0],32,20);
+  else if(type===3){g=new THREE.CapsuleGeometry(size[0],size[1]*2,8,20);g.rotateX(PI/2);}
+  else if(type===5){g=new THREE.CylinderGeometry(size[0],size[0],size[1]*2,32);g.rotateX(PI/2);}
+  else g=new THREE.BoxGeometry(size[0]*2,size[1]*2,size[2]*2);
+  const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:new THREE.Color().setRGB(rgba[0],rgba[1],rgba[2],THREE.SRGBColorSpace),roughness:.75}));
+  m.castShadow=type!==0;m.receiveShadow=true;return m;
+}
+function load(){
+  if(data){data.delete();model.delete();}
+  meshes.forEach(m=>{scene.remove(m);m.geometry.dispose();m.material.dispose();});
+  mj.FS.writeFile('/scene.xml',buildXML());
+  model=mj.MjModel.loadFromXML('/scene.xml');data=new mj.MjData(model);
+  meshes=[];
+  for(let i=0;i<model.ngeom;i++){
+    const m=geomMesh(model.geom_type[i],Array.from(model.geom_size.slice(3*i,3*i+3)),Array.from(model.geom_rgba.slice(4*i,4*i+4)));
+    scene.add(m);meshes.push(m);
+  }
+  objects.forEach((o,i)=>{o.geom=model.ngeom-objects.length+i;meshes[o.geom].userData.obj=i;});
+}
+const truePos=i=>Array.from(data.geom_xpos.slice(3*objects[i].geom,3*objects[i].geom+3));
+function trueGrasp(i){                       // exact simulator state (stages 1 and 2, and scoring)
+  const o=objects[i], p=truePos(i), R=data.geom_xmat.slice(9*o.geom,9*o.geom+9), heading=Math.atan2(R[3],R[0]);
+  const narrowY=o.kind==='box'&&o.size[0]>o.size[1];
+  return {x:p[0],y:p[1],height:2*halfHeight(o),axis:heading+(narrowY?PI/2:0),square:o.kind!=='box'};
+}
+function sync(){
+  const M=new THREE.Matrix4();
+  meshes.forEach((m,i)=>{
+    const p=data.geom_xpos, R=data.geom_xmat.slice(9*i,9*i+9);
+    m.position.set(p[3*i],p[3*i+1],p[3*i+2]);
+    M.set(R[0],R[1],R[2],0, R[3],R[4],R[5],0, R[6],R[7],R[8],0, 0,0,0,1);
+    m.quaternion.setFromRotationMatrix(M);
+  });
+  scene.updateMatrixWorld();
+}
+
+
+
+
+
+// ---------- task ----------
+const PARK={theta:2.9,r:.3,z:.3,roll:0,grip:.04}, SAFE=.2;
+let pose={...PARK}, queue=[], step=null, selected=-1, pick=null, goal=null, score={ok:0,n:0}, autoLeft=0, nextTrial=false;
+function start(){
+  pose={...PARK};queue=[];step=null;selected=-1;pick=null;goal=null;
+  const q=ik(pose);q.forEach((v,i)=>{data.ctrl[i]=v;});
+  for(let i=0;i<7;i++)data.qpos[i]=q[i];
+  mj.mj_forward(model,data);
+  selRing.visible=goalRing.visible=false;$('move').disabled=true;
+}
+const inReach=(x,y)=>{const r=Math.hypot(x,y);return r>=.25&&r<=.62&&x>.1&&Math.abs(y)<.45;};
+function plan(target,dest){
+  const th=Math.atan2(target.y,target.x), r=Math.hypot(target.x,target.y);
+  const th2=Math.atan2(dest.y,dest.x), r2=Math.hypot(dest.x,dest.y);
+  const rollFor=t=>{const period=target.square?PI/2:PI;return wrap(t+PI/2-target.axis,period);};
+  const z=Math.max(target.height/2,.022), roll=rollFor(th);
+  const above={theta:th,r,z:SAFE,roll,grip:.04};
+  queue=[above];
+
+  queue.push({...above,z},{...above,z,grip:0,wait:1},{...above,grip:0},
+    {theta:th2,r:r2,z:SAFE,roll,grip:0},{theta:th2,r:r2,z:z+.004,roll,grip:0},
+    {theta:th2,r:r2,z:z+.004,roll,grip:.04,wait:.9},{theta:th2,r:r2,z:SAFE,roll,grip:.04},{...PARK},
+    {call:()=>finish(dest),wait:.8});
+}
+function finish(dest){
+  queue.push({call:()=>{
+    const p=truePos(pick), err=Math.hypot(p[0]-dest.x,p[1]-dest.y), ok=err<.03&&p[2]<.07;
+    score.n++;if(ok)score.ok++;
+    say(`${ok?'Placed':'Failed'}: ${objects[pick].color} is ${(100*err).toFixed(1)} cm from the target. Success ${score.ok}/${score.n}.`);
+    selRing.visible=goalRing.visible=false;selected=-1;pick=null;goal=null;
+
+  }});
+}
+function move(){
+  if(queue.length||step||selected<0||!goal)return false;
+  let target;
+  if(STAGE<3){pick=selected;target=trueGrasp(pick);}
+
+  if(!inReach(target.x,target.y)){say('That object is out of reach.');return false;}
+  say(`Moving the ${objects[pick].color} ${objects[pick].kind}…`);
+  $('move').disabled=true;plan(target,goal);return true;
+}
+function controller(dt){
+  if(!step){
+    if(!queue.length)return;
+    const next=queue.shift();
+    if(next.call){next.call();if(next.wait)step={t:0,T:next.wait,from:{...pose},to:{...pose}};return;}
+    const d=Math.max(Math.abs(wrap(next.theta-pose.theta))/1.4,Math.hypot(next.r-pose.r,next.z-pose.z)/.25,Math.abs(next.roll-pose.roll)/2);
+    step={t:0,T:next.wait||Math.max(.5,1.5*d),from:{...pose},to:next};
+  }
+  step.t+=dt;
+  const s=Math.min(1,step.t/step.T), e=s*s*(3-2*s), {from,to}=step;
+  for(const k of['theta','r','z','roll'])pose[k]=from[k]+(to[k]-from[k])*e;
+  pose.grip+=clamp(to.grip-pose.grip,-.06*dt,.06*dt);       // close the gripper gently
+  const q=ik(pose);if(q)q.forEach((v,i)=>{data.ctrl[i]=v;});
+  const settled=q&&q.slice(0,5).every((v,i)=>Math.abs(v-data.qpos[i])<.008);
+  if(s>=1&&step.t>step.T+.15&&(settled||step.t>step.T+1.5))step=null;
+}
+function advance(seconds){
+  const dt=model.opt.timestep;
+  for(let n=Math.round(seconds/dt);n>0;n--){
+
+    controller(dt);mj.mj_step(model,data);
+  }
+}
+function reset(){
+
+  if(STAGE<4)objects=defaultObjects();
+  load();start();sync();autoLeft=0;nextTrial=false;
+
+  $('info').textContent='';say('1. Tap an object. 2. Tap the floor for the destination. 3. Press Move.');
+}
+
+
+// ---------- touch and click ----------
+const ray=new THREE.Raycaster();ray.layers.set(0);
+function tap(x,y){
+  if(queue.length||step)return;
+  const b=renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((x-b.left)/b.width*2-1,-(y-b.top)/b.height*2+1),camera);
+  const hit=ray.intersectObjects(meshes,false)[0];if(!hit)return;
+  const i=hit.object.userData.obj;
+  if(i!==undefined){selected=i;say(`Selected the ${objects[i].color} ${objects[i].kind}. Now tap the floor.`);}
+  else if(hit.object===meshes[0]){
+    const p=hit.point;
+    if(!inReach(p.x,p.y)){say('That spot is out of reach. Tap closer to the front of the robot.');return;}
+    if(objects.some((o,k)=>k!==selected&&Math.hypot(truePos(k)[0]-p.x,truePos(k)[1]-p.y)<.09)){say('Too close to another object.');return;}
+    goal={x:p.x,y:p.y};goalRing.position.set(p.x,p.y,.003);goalRing.visible=true;
+    say(selected<0?'Destination set. Now tap an object.':'Ready. Press Move.');
+  }
+  $('move').disabled=selected<0||!goal;
+}
+const el=renderer.domElement, fingers=new Map();let moved=0,downAt=0,multi=false;
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);if(!fingers.size){moved=0;downAt=performance.now();multi=false;}fingers.set(e.pointerId,[e.clientX,e.clientY]);if(fingers.size>1)multi=true;};
+el.onpointermove=e=>{
+  const old=fingers.get(e.pointerId);if(!old)return;
+  const now=[e.clientX,e.clientY];moved+=Math.hypot(now[0]-old[0],now[1]-old[1]);
+  if(fingers.size===1&&moved>8){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.1,1.5);}
+  else if(fingers.size===2){const o=[...fingers].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,4);}
+  fingers.set(e.pointerId,now);
+};
+el.onpointerup=e=>{if(fingers.delete(e.pointerId)&&!fingers.size&&!multi&&moved<=8&&performance.now()-downAt<600)tap(e.clientX,e.clientY);};
+el.onpointercancel=e=>fingers.delete(e.pointerId);
+el.onwheel=e=>{e.preventDefault();dist=clamp(dist*(1+e.deltaY*.001),.7,4);};
+
+$('move').onclick=move;$('reset').onclick=reset;
+reset();
+$('reset').disabled=false;
+
+
+function resize(){
+  const w=$('view').clientWidth,h=$('view').clientHeight;
+  if(w&&h){renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}
+}
+new ResizeObserver(resize).observe($('view'));resize();
+let last,frames=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(last??now))/1000);last=now;
+  advance(dt);sync();
+  if(selected>=0){const p=truePos(selected);selRing.position.set(p[0],p[1],.004);selRing.visible=true;}
+
+  placeCamera();renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// hooks for testing from the browser console
+// ================= enhanced look (main view and robot cameras) =================
+// Same scene for the person and the robot cameras. Layer 2: physical objects (both see them). Layer 3: screen aids (person only).
+// Depth pictures (overrideMaterial) are drawn without any of the additions, so measured geometry is the simulator's.
+{
+const CAMERA_EXPOSURE=.62, EXTRA=2, AID=3;
+const rawMain=renderer.render.bind(renderer), rawSensor=typeof sensor!=='undefined'?sensor.render.bind(sensor):null;
+const makeEnv=r=>{const s=new THREE.Scene(), panel=(w,h,c,k,p)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(k),side:THREE.DoubleSide}));m.position.set(...p);m.lookAt(0,0,0);s.add(m);};
+  s.add(new THREE.Mesh(new THREE.BoxGeometry(10,10,10),new THREE.MeshBasicMaterial({color:0x2d2d2f,side:THREE.BackSide})));
+  panel(4,4,0xffffff,3,[0,0,4.8]);panel(2,4,0xeef0f4,2,[-4.8,1,1]);panel(2,3,0xffe6c4,1.6,[4,-3,1.5]);panel(6,1,0xffffff,1,[0,4.8,.5]);
+  const g=new THREE.PMREMGenerator(r), t=g.fromScene(s,.04).texture;g.dispose();return t;};
+const envMain=makeEnv(renderer), envCam=rawSensor&&makeEnv(sensor);
+for(const r of [renderer,...(rawSensor?[sensor]:[])]){r.toneMapping=THREE.ACESFilmicToneMapping;r.shadowMap.type=THREE.PCFSoftShadowMap;}
+const canvasTex=(w,h,draw)=>{const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'),w,h);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=8;return t;};
+const backdrop=canvasTex(4,256,(x,w,h)=>{const g=x.createLinearGradient(0,0,0,h);g.addColorStop(0,'#3b4556');g.addColorStop(.55,'#1d222b');g.addColorStop(1,'#0e1014');x.fillStyle=g;x.fillRect(0,0,w,h);});
+const phys=o=>new THREE.MeshPhysicalMaterial(o);
+const STEEL=phys({color:0xd4d8de,metalness:1,roughness:.28}), DARK=phys({color:0x505358,metalness:.7,roughness:.4}), GRAPHITE=phys({color:0x34363a,metalness:.6,roughness:.4}),
+  RUBBER=phys({color:0x121316,roughness:.85}), ALU=phys({color:0xc2c8d0,metalness:.95,roughness:.38}), WHITE=phys({color:0xeef0f3,metalness:.1,roughness:.3,clearcoat:.8}),
+  ORANGE=phys({color:0xff7a1a,metalness:.2,roughness:.35,clearcoat:1,clearcoatRoughness:.2}), PAINT=phys({color:0x39404c,metalness:.4,roughness:.55}),
+  BODYM=phys({color:0x515459,metalness:.55,roughness:.42,clearcoat:.5}), DOORM=phys({color:0xe9ebee,metalness:.05,roughness:.28,clearcoat:1,clearcoatRoughness:.15});
+const lit=(c,k=1.8)=>phys({color:0x111111,emissive:c,emissiveIntensity:k});
+const deco=(geo,m,p=[0,0,0],parent=scene,shadow=true,layer=EXTRA)=>{const o=new THREE.Mesh(geo,m);o.position.set(...p);o.layers.set(layer);o.castShadow=shadow;o.receiveShadow=true;o.userData.deco=true;parent.add(o);return o;};
+const group=(p=[0,0,0],parent=scene)=>{const g=new THREE.Group();g.position.set(...p);parent.add(g);return g;};
+const cyl=(r,h,m,p,parent,axis='z',seg=32)=>{const g=new THREE.CylinderGeometry(r,r,h,seg);if(axis==='z')g.rotateX(PI/2);else if(axis==='x')g.rotateZ(PI/2);return deco(g,m,p,parent);};
+function rbox(w,d,h,r,m,p,parent=scene,shadow=true){
+  const sh=new THREE.Shape(), x=w/2-r, y=d/2-r;
+  sh.absarc(x,y,r,0,PI/2);sh.absarc(-x,y,r,PI/2,PI);sh.absarc(-x,-y,r,PI,1.5*PI);sh.absarc(x,-y,r,1.5*PI,2*PI);
+  const b=Math.min(r,h/4), g=new THREE.ExtrudeGeometry(sh,{depth:h-2*b,bevelEnabled:true,bevelThickness:b,bevelSize:b,bevelOffset:-b,bevelSegments:2,curveSegments:5});
+  g.translate(0,0,-(h-2*b)/2);return deco(g,m,p,parent,shadow);}
+const tube=(pts,r,m,parent=scene)=>deco(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(v=>new THREE.Vector3(...v))),48,r,10),m,[0,0,0],parent);
+// ---------- robot arm and cabinet: new materials and added parts, fixed to the simulated parts so they move with them
+function motor(parent,p,r,len){                                   // finned motor housing, axis = y
+  const g=group(p,parent);cyl(r,len,WHITE,[0,0,0],g,'y');
+  for(let k=-2;k<=2;k++)cyl(r*1.07,len*.035,GRAPHITE,[0,k*len*.085,0],g,'y');
+  for(const s of [-1,1]){cyl(r*.86,len*.1,GRAPHITE,[0,s*len*.54,0],g,'y');cyl(r*.45,len*.08,STEEL,[0,s*len*.62,0],g,'y');
+    for(let k=0;k<6;k++)cyl(r*.07,len*.05,STEEL,[r*.65*Math.cos(PI/3*k),s*len*.6,r*.65*Math.sin(PI/3*k)],g,'y',8);}
+}
+const near=(a,b)=>Math.abs(a-b)<.001;
+function fit(o){                                                  // returns the new material of one simulated part
+  const g=o.geometry, q=g.parameters, c=o.material.color.getHex();
+  if(g.type==='PlaneGeometry')return null;
+  if(g.type==='CylinderGeometry'&&near(q.radiusTop,.07)){          // base column
+    for(const z of [-.128,.128]){cyl(.082,.022,GRAPHITE,[0,0,z],o);cyl(.074,.008,STEEL,[0,0,z-Math.sign(z)*.018],o);}
+    rbox(.22,.22,.012,.025,DARK,[0,0,-.134],o);for(const x of [-.085,.085])for(const y of [-.085,.085])cyl(.01,.012,STEEL,[x,y,-.124],o,'z',6);
+    for(let k=0;k<12;k++){const a=PI/6*k, f=rbox(.006,.004,.15,.0015,GRAPHITE,[.071*Math.cos(a),.071*Math.sin(a),0],o);f.rotation.z=a+PI/2;}
+    return BODYM;}
+  if(g.type==='CapsuleGeometry'){                                   // links: motor at the lower end, bands, cable
+    const L=q.length, r=q.radius;motor(o,[0,0,-L/2],r*1.55,r*3.2);
+    for(const z of [-L/2+r*2.4,L/2-r*2])cyl(r*1.08,.014,GRAPHITE,[0,0,z],o);
+    cyl(r*1.02,L*.34,DARK,[0,0,0],o);
+    tube([[r*.9,0,-L/2+.02],[r*1.75,0,-L/4],[r*1.55,0,L/4],[r*.9,0,L/2-.02]],.005,RUBBER,o);
+    return WHITE;}
+  if(g.type==='SphereGeometry'&&c!==0&&near(q.radius,.06)){motor(o,[0,0,0],.062,.15);cyl(.066,.03,GRAPHITE,[0,0,-.045],o);return BODYM;}
+  if(g.type==='SphereGeometry'&&near(q.radius,.035)){motor(o,[0,0,0],.036,.09);return BODYM;}
+  if(g.type!=='BoxGeometry')return false;
+  const w=q.width/2, d=q.height/2, h=q.depth/2;
+  if(near(w,.022)&&near(d,.05)){rbox(.05,.106,.034,.008,WHITE,[0,0,.003],o);cyl(.024,.012,STEEL,[0,0,-.024],o);
+    for(const y of [-.035,.035])for(const x of [-.019,.019])cyl(.003,.004,STEEL,[x,y,.022],o,'z',8);
+    rbox(.02,.044,.022,.004,GRAPHITE,[-.034,0,0],o);cyl(.006,.006,RUBBER,[-.034,0,.013],o);return GRAPHITE;}
+  if(near(w,.012)&&near(d,.006)){for(let k=0;k<4;k++)deco(new THREE.BoxGeometry(.0245,.0125,.0035),RUBBER,[0,0,.008+.008*k],o);return ALU;}
+  if(near(w,.009)&&near(d,.04)){return null;}      // handle bar keeps its color
+  if(near(w,.0325)){for(const s of [-1,1])cyl(.0075,.004,STEEL,[s*.0325,0,0],o,'x');return STEEL;}
+  if(near(w,.074)&&near(d,.23)){                                    // top and bottom of the cabinet
+    if(o.position.z>.1){rbox(.158,.49,.014,.006,STEEL,[.012,0,.013],o);rbox(.146,.478,.004,.002,GRAPHITE,[.012,0,.0215],o);}
+    else{rbox(.13,.44,.012,.004,RUBBER,[.012,0,-.001],o);}
+    return BODYM;}
+  if(near(w,.006)&&near(d,.23)){for(const y of [-.14,-.07,0,.07,.14])deco(new THREE.BoxGeometry(.002,.028,.11),GRAPHITE,[.0065,y,0],o);return BODYM;}
+  if(near(w,.074)&&near(d,.006)){const s=Math.sign(o.position.y||1);for(const x of [-.06,.06])for(const z of [-.075,.075])cyl(.006,.004,STEEL,[x,s*.0075,z],o,'y',6);return BODYM;}
+  if(near(w,.01)&&h>.08){                                           // drawer front and door: raised frame and screws
+    const W=2*d, H=2*h;for(const [y,z,a,b] of [[0,h-.008,W-.012,.006],[0,-h+.008,W-.012,.006],[d-.008,0,.006,H-.012],[-d+.008,0,.006,H-.012]])deco(new THREE.BoxGeometry(.002,a,b),ALU,[-w-.001,y,z],o);
+    for(const y of [-d+.02,d-.02])for(const z of [-h+.02,h-.02])cyl(.004,.003,STEEL,[-w-.0015,y,z],o,'x',8);
+    if(d>.103)for(const z of [-.05,.05])cyl(.007,.034,STEEL,[-.004,d+.001,z],o);
+    return DOORM;}
+  if(c!==0&&near(w,.06))return ALU;
+  if(near(w,.004)||near(h,.004)||near(d,.004))return ALU;
+  return false;                                                     // an object to be moved: keeps its color
+}
+const cache=new WeakMap(), made=new WeakMap(), hsl={};
+function material(o){
+  if(made.has(o))return made.get(o);
+  let m=o.userData.obj!==undefined?false:fit(o);
+  if(o.geometry.type==='PlaneGeometry'&&o.geometry.parameters.width>=1.5)m=floorMat;
+  if(!m){const src=o.material;m=cache.get(src);if(!m){m=phys({color:src.color.clone(),roughness:.6,clearcoat:.15});m.userData.k=.25;cache.set(src,m);}m.userData.src=src;}
+  made.set(o,m);return m;}
+// ---------- floor, safety zone, walls
+const floorTex=canvasTex(1024,1024,(x,w)=>{x.fillStyle='#6f757f';x.fillRect(0,0,w,w);
+  for(let i=0;i<260;i++){const r=20+Math.random()*120,v=90+Math.random()*60,g=x.createRadialGradient(0,0,0,0,0,r);g.addColorStop(0,`rgba(${v},${v+4},${v+10},.12)`);g.addColorStop(1,'rgba(0,0,0,0)');
+    x.save();x.translate(Math.random()*w,Math.random()*w);x.fillStyle=g;x.fillRect(-r,-r,2*r,2*r);x.restore();}
+  for(let i=0;i<30000;i++){const v=80+Math.random()*100;x.fillStyle=`rgba(${v},${v},${v+6},.22)`;x.fillRect(Math.random()*w,Math.random()*w,2,2);}
+  x.strokeStyle='rgba(40,44,52,.55)';x.lineWidth=5;x.strokeRect(0,0,w,w);});
+floorTex.wrapS=floorTex.wrapT=THREE.RepeatWrapping;floorTex.repeat.set(4,4);
+const floorMat=phys({map:floorTex,roughness:.38,metalness:.1});floorMat.userData.k=.5;
+const stripeTex=canvasTex(128,32,(x,w,h)=>{x.fillStyle='#d9a21c';x.fillRect(0,0,w,h);x.fillStyle='#1b1d22';for(let i=-32;i<w;i+=32){x.beginPath();x.moveTo(i,h);x.lineTo(i+16,h);x.lineTo(i+48,0);x.lineTo(i+32,0);x.fill();}});
+for(const [w,px,py,rz] of [[1.7,.15,-.72,0],[1.7,.15,.72,0],[1.44,-.7,0,PI/2],[1.44,1,0,PI/2]]){
+  const m=stripeTex.clone();m.wrapS=THREE.RepeatWrapping;m.repeat.set(w/.11,1);m.needsUpdate=true;
+  deco(new THREE.PlaneGeometry(w,.028),phys({map:m,roughness:.5}),[px,py,.0012],scene,false).rotation.z=rz;}
+const wallTex=canvasTex(1024,512,(x,w,h)=>{x.fillStyle='#2a313d';x.fillRect(0,0,w,h);
+  for(let i=0;i<8;i++){x.fillStyle=i%2?'#2d3541':'#29303b';x.fillRect(i*128,0,126,h);}
+  for(let i=0;i<4;i++){const g=x.createLinearGradient(0,40,0,200);g.addColorStop(0,'#bfe0ff');g.addColorStop(1,'#5d87b8');x.fillStyle=g;x.fillRect(60+i*250,50,190,130);x.fillStyle='#2a313d';x.fillRect(152+i*250,50,6,130);x.fillRect(60+i*250,112,190,6);}
+  x.fillStyle='#d9a21c';x.fillRect(0,h-60,w,10);});
+for(const [p,rz] of [[[0,2.4,.9],0],[[0,-2.4,.9],PI],[[2.4,0,.9],-PI/2],[[-2.4,0,.9],PI/2]]){
+  const g=group(p);g.rotation.z=rz;const m=deco(new THREE.PlaneGeometry(4.8,1.8),new THREE.MeshBasicMaterial({map:wallTex,toneMapped:false}),[0,0,0],g,false);m.rotation.x=PI/2;m.receiveShadow=false;}
+const blob=canvasTex(128,128,x=>{const g=x.createRadialGradient(64,64,4,64,64,62);g.addColorStop(0,'rgba(0,0,0,.6)');g.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=g;x.fillRect(0,0,128,128);});
+const contact=(x,y,w,h)=>{deco(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({map:blob,transparent:true,depthWrite:false}),[x,y,.0016],scene,false).receiveShadow=false;};
+contact(0,0,.42,.42);
+// ---------- aluminium cell frame
+function profile(a,b,size=.04){const A=new THREE.Vector3(...a), d=new THREE.Vector3(...b).sub(A), g=group(A.clone().addScaledVector(d,.5).toArray());
+  g.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),d.clone().normalize());const len=d.length();rbox(size,size,len,.004,ALU,[0,0,0],g);
+  for(const [x,y,w,h] of [[size/2,0,.0012,size*.28],[-size/2,0,.0012,size*.28],[0,size/2,size*.28,.0012],[0,-size/2,size*.28,.0012]])deco(new THREE.BoxGeometry(w,h,len*.985),GRAPHITE,[x,y,0],g,false);}
+const frameParts=[];                                                 // parts in front of the viewer are left out of the main view
+const corners=[[-.85,-.85],[1.15,-.85],[1.15,.85],[-.85,.85]];
+const member=(x,y,build)=>{const from=scene.children.length;build();frameParts.push({x:x-.15,y,parts:scene.children.slice(from)});};
+corners.forEach(([x,y])=>{member(x,y,()=>{profile([x,y,.01],[x,y,1.15]);rbox(.055,.055,.016,.006,ORANGE,[x,y,1.16]);});rbox(.11,.11,.012,.014,GRAPHITE,[x,y,.006]);contact(x,y,.22,.22);});
+for(const [a,b] of [[[-.85,-.85],[-.85,.85]],[[-.85,.85],[1.15,.85]],[[1.15,-.85],[1.15,.85]]])member((a[0]+b[0])/2,(a[1]+b[1])/2,()=>profile([...a,1.13],[...b,1.13],.03));
+// ---------- control cabinet with a live screen and stack light; workbench
+const panel=group([.95,.6,0]);panel.rotation.z=-.8;contact(.95,.6,.45,.35);
+rbox(.2,.13,.34,.012,PAINT,[0,0,.17],panel);rbox(.17,.02,.11,.006,GRAPHITE,[0,-.068,.255],panel);
+const screenCanvas=document.createElement('canvas');screenCanvas.width=512;screenCanvas.height=320;const screenTex=new THREE.CanvasTexture(screenCanvas);screenTex.colorSpace=THREE.SRGBColorSpace;
+{const m=deco(new THREE.PlaneGeometry(.155,.097),new THREE.MeshBasicMaterial({map:screenTex,toneMapped:false}),[0,-.0793,.255],panel,false);m.rotation.x=PI/2;m.receiveShadow=false;}
+[[-.055,0x2bff6a],[-.02,0xffb020],[.015,0xff3b30]].forEach(([x,c])=>cyl(.011,.012,lit(c,.9),[x,-.07,.15],panel,'y'));
+cyl(.022,.018,phys({color:0xd61f1f,roughness:.3,clearcoat:1}),[.06,-.074,.15],panel,'y');
+for(let k=0;k<5;k++)deco(new THREE.BoxGeometry(.12,.002,.005),DARK,[0,-.066,.05+.012*k],panel,false);
+cyl(.007,.09,STEEL,[.06,.02,.385],panel);
+const stack=[0x2bff6a,0xffb020,0xff3b30].map((c,i)=>cyl(.019,.032,lit(c,.15),[.06,.02,.446+.034*i],panel));
+tube([[.9,.55,.02],[.6,.6,.006],[.1,.45,.006],[-.05,.1,.006]],.008,RUBBER);
+const bench=group([-.55,.6,0]);bench.rotation.z=.5;contact(-.55,.6,.6,.4);
+rbox(.36,.2,.022,.006,phys({color:0x8c8078,roughness:.55}),[0,0,.19],bench);
+for(const [x,y] of [[-.16,-.085],[.16,-.085],[-.16,.085],[.16,.085]])rbox(.022,.022,.18,.004,GRAPHITE,[x,y,.09],bench);
+[-.1,-.02,.07].forEach((x,i)=>rbox(.055,.055,.05,.008,[STEEL,DARK,WHITE][i],[x,.02,.228],bench));
+// ---------- aids for the person only: camera models with field of view, labels, path of the gripper
+function label(text,p){const t=canvasTex(512,96,(x,w,h)=>{x.font='600 44px system-ui,sans-serif';const tw=x.measureText(text).width+48;
+    x.fillStyle='rgba(12,15,20,.78)';x.beginPath();x.roundRect((w-tw)/2,14,tw,68,34);x.fill();x.fillStyle='#fff';x.textAlign='center';x.textBaseline='middle';x.fillText(text,w/2,50);});
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:t,depthTest:false,sizeAttenuation:false,toneMapped:false}));s.position.set(...p);s.scale.set(.26,.049,1);s.layers.set(AID);s.renderOrder=10;scene.add(s);return s;}
+label('Robot arm',[-.05,0,.5]);
+if(typeof cams!=='undefined'&&Array.isArray(cams))cams.forEach(c=>{if(!c.cam||c.cam.position.lengthSq()<.01||/wrist/i.test(c.name||''))return;
+  const g=new THREE.Group();g.position.copy(c.cam.position);c.cam.updateMatrixWorld();g.quaternion.copy(c.cam.quaternion);scene.add(g);
+  deco(new THREE.BoxGeometry(.09,.026,.026),DARK,[0,0,.02],g,false,AID);for(const x of [-.025,.012,.03])deco(new THREE.CylinderGeometry(.008,.009,.008,20).rotateX(PI/2),RUBBER,[x,0,.004],g,false,AID);
+  const hh=.22*Math.tan(c.cam.fov*PI/360), hw=hh*c.cam.aspect, v=[[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([x,y])=>new THREE.Vector3(x,y,-.22)), pts=[];
+  v.forEach((a,i)=>pts.push(new THREE.Vector3(),a,a,v[(i+1)%4]));
+  const l=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0x59c8ff,transparent:true,opacity:.35}));l.layers.set(AID);g.add(l);
+  label((c.name||'')+' camera',[c.cam.position.x,c.cam.position.y,c.cam.position.z+.08]);});
+const TRAIL=80, trailPos=new Float32Array(TRAIL*3), trailCol=new Float32Array(TRAIL*3), trailGeo=new THREE.BufferGeometry();
+trailGeo.setAttribute('position',new THREE.BufferAttribute(trailPos,3));trailGeo.setAttribute('color',new THREE.BufferAttribute(trailCol,3));
+for(let i=0;i<TRAIL;i++){const k=(i/(TRAIL-1))**1.6;trailCol.set([.15*k+.05,.85*k+.1,k+.12],3*i);}
+const trail=new THREE.Line(trailGeo,new THREE.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.9,blending:THREE.AdditiveBlending,depthWrite:false}));
+trail.layers.set(AID);trail.frustumCulled=false;scene.add(trail);
+let trailReady=false, screenAt=0, cabinetLabel=null;
+function live(){                                                    // screen, stack light, path: main view only
+  const hand=scene.children.find(o=>o.isMesh&&o.geometry.type==='BoxGeometry'&&near(o.geometry.parameters.width,.044)&&near(o.geometry.parameters.height,.1));
+  if(hand){const tip=new THREE.Vector3(0,0,.085).applyQuaternion(hand.quaternion).add(hand.position).toArray();
+    if(!trailReady){for(let i=0;i<TRAIL;i++)trailPos.set(tip,3*i);trailReady=true;}else{trailPos.copyWithin(0,3);trailPos.set(tip,3*(TRAIL-1));}
+    trailGeo.attributes.position.needsUpdate=true;}
+  if(!cabinetLabel){const top=scene.children.find(o=>o.isMesh&&o.geometry.type==='BoxGeometry'&&near(o.geometry.parameters.height,.46)&&o.position.z>.1);
+    if(top)cabinetLabel=label('Cabinet',[top.position.x,top.position.y,.34]);}
+  const now=performance.now();if(now-screenAt<500)return;screenAt=now;
+  const text=(document.getElementById('status')||document.getElementById('title'))?.textContent||'', x=screenCanvas.getContext('2d');
+  const busy=!!(window.sim&&(window.sim.busy?.()||window.sim.running?.()));
+  x.fillStyle='#07131f';x.fillRect(0,0,512,320);x.fillStyle='#59c8ff';x.font='700 40px system-ui';x.fillText(busy?'WORKING':'READY',24,54);x.fillStyle='#fff';x.font='30px system-ui';
+  let line='',y=118;for(const w of text.split(' ')){if(x.measureText(line+w).width>464){x.fillText(line,24,y);line='';y+=44;}line+=w+' ';}x.fillText(line,24,y);screenTex.needsUpdate=true;
+  stack[0].material.emissiveIntensity=busy?2.2:.15;stack[1].material.emissiveIntensity=busy?.15:2.2;}
+// ---------- drawing
+const rim=new THREE.DirectionalLight(0xf2f4f8,1.4);rim.position.set(-.8,.9,.5);rim.visible=false;scene.add(rim);
+const warm=new THREE.PointLight(0xffc48a,.5,2.5);warm.position.set(.6,-.5,.55);warm.visible=false;scene.add(warm);
+const fog=new THREE.Fog(0x1d222b,4,8);
+const hemi_=scene.children.find(o=>o.isHemisphereLight), sun_=scene.children.find(o=>o.isDirectionalLight&&o!==rim);
+function draw(raw,env,exposure,r,sc,cam,person){
+  if(sc!==scene||sc.overrideMaterial)return raw(sc,cam);            // depth pictures: simulator geometry only
+  if(person)live();
+  for(const f of frameParts){const front=person&&(f.x*(cam.position.x-.15)+f.y*cam.position.y)>.15;f.parts.forEach(o=>o.visible=!front);}
+  const swapped=[], h=hemi_.intensity, s=sun_.intensity, bg=sc.background;
+  for(const o of [...sc.children])if(o.isMesh&&!o.userData.deco&&o.material?.isMeshStandardMaterial&&!o.material.isMeshPhysicalMaterial){
+    const n=material(o);if(n.userData.src)n.color.copy(n.userData.src.color),n.emissive.copy(n.userData.src.emissive);swapped.push([o,o.material]);o.material=n;}
+  sc.traverse(o=>{const m=o.material;if(m?.isMeshPhysicalMaterial){m.envMap=env;m.envMapIntensity=m.userData.k??.9;}});
+  cam.layers.enable(EXTRA);if(person)cam.layers.enable(AID);
+  rim.visible=warm.visible=true;hemi_.intensity=h*.45/1.6;sun_.intensity=s*1.3;sc.background=backdrop;sc.fog=fog;r.toneMappingExposure=exposure;
+  raw(sc,cam);
+  cam.layers.disable(EXTRA);cam.layers.disable(AID);
+  swapped.forEach(([o,m])=>o.material=m);rim.visible=warm.visible=false;hemi_.intensity=h;sun_.intensity=s;sc.background=bg;sc.fog=null;}
+renderer.render=(sc,cam)=>draw(rawMain,envMain,1.05,renderer,sc,cam,true);
+if(rawSensor)sensor.render=(sc,cam)=>draw(rawSensor,envCam,CAMERA_EXPOSURE,sensor,sc,cam,false);
+if(typeof look!=='undefined'&&typeof dist!=='undefined'){look.x-=.1;look.z+=.1;dist*=1.22;}        // show the whole arm and the cabinet
+if(typeof cams!=='undefined'&&Array.isArray(cams)&&typeof capture==='function')requestAnimationFrame(()=>cams.forEach(c=>{if(c.cam)capture(c);}));   // first pictures already with this scene
+window.lookReady=true;
+}
+window.sim={advance,move,reset,
+  select:i=>{selected=i;},goal:(x,y)=>{goal={x,y};},
+  busy:()=>!!(queue.length||step),status:()=>$('status').textContent,
+  count:()=>objects.length,pos:truePos,truth:trueGrasp,score:()=>score,
+  screen:(x,y,z)=>{const v=new THREE.Vector3(x,y,z).project(camera),b=el.getBoundingClientRect();return [b.left+(v.x+1)/2*b.width,b.top+(1-v.y)/2*b.height];},
+
+
+};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));console.error(err);});
+</script><!--stbox-->
+<details id="stbox"><summary>Info and tests</summary>
+<!--selftest-->
+<div id="selftest"><p><b>Tests:</b> <button type="button" id="st-run">Run tests</button> Reload the page afterwards.</p><div id="st-out"></div>
+<p id="st-note"><b>Note, run time:</b> measured on a test machine: 2 CPU cores (Intel Xeon, 2.30 GHz), 7.8 GB RAM, no GPU (3D drawn by the CPU), Ubuntu 24.04, headless Chromium, window 390&times;750. Opening with the libraries already on disk: 1 s. Running the tests: 11 s. A device with a GPU gives different times.</p></div>
+<script>
+document.getElementById('st-run').onclick=async e=>{e.target.disabled=true;const out=document.getElementById('st-out');out.textContent='Running…';
+ const res=[],t0=performance.now(),check=(name,ok,got)=>res.push({name,ok:!!ok,got});
+ const until=async(f,max)=>{for(let i=0;i<max;i++){if(f())return true;await new Promise(r=>setTimeout(r));}return false;};
+ try{if(!window.sim)throw new Error('the simulation is still loading');
+sim.reset();sim.advance(1);sim.select(0);sim.goal(.45,-.22);check('move command is accepted',sim.move());await until(()=>{sim.advance(.2);return !sim.busy();},600);
+const p=sim.pos(0),d=Math.hypot(p[0]-.45,p[1]+.22);check('object ends within 50 mm of the destination',d<.05,(1000*d).toFixed(1)+' mm');
+ }catch(err){check('run without errors',false,err.message);}
+ const s=Math.round((performance.now()-t0)/1000), bad=res.filter(r=>!r.ok).length;window.selfresult={res,seconds:s};
+ out.textContent='';for(const r of res){const p=document.createElement('p');p.textContent=(r.ok?'PASS ':'FAIL ')+r.name+' ('+r.got+')';out.append(p);}
+ const p=document.createElement('p');p.textContent=(bad?bad+' test(s) failed':'All tests passed')+' in '+s+' s';out.append(p);e.target.disabled=false;};
+</script>
+<!--/selftest-->
+</details>
+<!--/stbox-->
+<footer class="by" style="flex:none;text-align:center;font:11px/1.6 system-ui,sans-serif;color:#8a93a0;padding:2px 0">By SpicyTech</footer>
+</body></html>

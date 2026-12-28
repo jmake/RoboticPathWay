@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Stage 20 - Gripper and learned detector</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#15181d;color:#eef0f3;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+#stage{flex:1;min-height:0;position:relative}
+#slot0{position:absolute;inset:0;background:#000}
+.panel{position:absolute;inset:0;overflow-y:auto;background:#15181d;padding:8px 10px 14px;z-index:2}
+body.nc .panel{display:none}
+#thumbs{flex:none;display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;padding:4px}
+.slot{position:relative;aspect-ratio:16/9;background:#000;border-radius:6px;overflow:hidden;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.vw{position:absolute;inset:0}
+.vw canvas{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:contain}
+#v3d canvas{touch-action:none;object-fit:fill}
+.slot canvas{pointer-events:none}
+.tag{position:absolute;left:6px;bottom:4px;font-size:11px;font-weight:700;background:#0009;padding:1px 6px;border-radius:4px;pointer-events:none;z-index:1}
+button{flex:1;padding:11px 4px;font:inherit;border:0;border-radius:8px;background:#3a424e;color:#fff}
+button.on{background:#2f7de1}button:disabled{opacity:.45}
+#ctl{aspect-ratio:16/9;width:100%;font-weight:700}
+.row{display:flex;gap:6px;margin-top:6px}
+#title{font-weight:700;margin:10px 0 2px}#text,.s{color:#aab2bd;font-size:13px;margin:2px 0}
+table{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px}td,th{border:1px solid #3a424e;padding:3px 6px;text-align:right}td:first-child,th:first-child{text-align:left}
+#about{margin-top:10px;font-size:13px}#about summary{cursor:pointer;font-weight:700;padding:6px 0}#about p{margin:4px 0}
+@media (orientation:landscape){body{flex-direction:row}#thumbs{grid-template-columns:1fr 1fr;grid-auto-rows:minmax(0,1fr);width:34%;height:100%}.slot,#ctl{aspect-ratio:auto;min-height:0}}
+select{flex:1;min-width:0;padding:10px 4px;font:inherit;border:0;border-radius:8px;background:#262c35;color:#fff}#orderlist{margin-top:6px}#orderlist td{text-align:left}#orderlist td+td{text-align:right}
+#beltbox{flex:1;display:flex;align-items:center;gap:10px;padding:4px 12px;border-radius:8px;background:#262c35}#beltlabel{white-space:nowrap;min-width:92px}#belt{flex:1;height:32px}
+</style><style>#selftest{font:13px system-ui,sans-serif;color:#e8edf4}#selftest button{font:inherit;padding:6px 12px}
+#stbox{position:fixed;left:6px;top:6px;z-index:99;max-width:min(92vw,420px);max-height:80vh;overflow:auto;background:#151a22ee;color:#e8edf4;border:1px solid #3a4250;border-radius:8px;padding:4px 8px;font:13px system-ui,sans-serif}</style></head><body class="nc">
+<div id="stage">
+<div id="slot0"><div class="vw" id="v3d"><span class="tag">3D</span></div></div>
+<div class="panel">
+<div class="row"><select id="on" aria-label="Quantity"><option>1</option><option>2</option><option>3</option></select><select id="oc" aria-label="Color"><option>red</option><option>blue</option><option>green</option></select><select id="os" aria-label="Shape"><option>circle</option><option>square</option><option>triangle</option></select></div>
+<div class="row"><button id="add">Add to order</button><button id="clear">Clear order</button></div>
+<table id="orderlist"></table>
+<p id="title">Loading…</p><p id="text"></p>
+<div class="row"><button id="run" disabled>Start</button><button id="speed" disabled>Speed 1x</button></div>
+<div class="row"><label id="beltbox"><span id="beltlabel">Belt 8 cm/s</span><input id="belt" type="range" min="5" max="16" step="1" value="8" aria-label="Belt speed in cm/s" disabled></label></div>
+<div class="row"><button id="detector">Detector: network</button><button id="wrist">Wrist correction: on</button></div>
+<div class="row"><button id="train">Train detector from zero</button></div>
+<p class="s" id="trainmsg"></p>
+<div class="row"><button id="cal" disabled>Calibrate camera</button><button id="scratch" disabled>Start from scratch</button></div>
+<table id="compare"></table><table id="stats"></table><table id="caltable"></table>
+<details id="about"><summary>What this app does</summary>
+<p><b>Goal:</b> you write an order. A delta robot picks those pieces from a belt with two fingers and puts them in the tray.</p>
+<p><b>Mixed piles:</b> pieces often touch or lie partly on each other. The robot takes the highest one first and only where both fingers fit.</p>
+<p><b>Gripper:</b> two fingers with limited force, simulated in MuJoCo. A piece is held only by contact and friction.</p>
+<p><b>Learned detector:</b> a small TensorFlow.js network finds each piece and its shape and angle. It looks at heights seen from above, built from the depth camera. It learned from drawn pictures with random noise, holes and poses. The stored network was trained longer, outside the page. "Train detector from zero" trains a new one in the page; it is shorter and less accurate.</p>
+<p><b>Rules detector:</b> the earlier outline method. Both detectors see every picture; the table compares them. The selected one drives the robot.</p>
+<p><b>Wrist camera:</b> just before grasping, it looks down again and corrects the target.</p>
+<p><b>Still hand-coded:</b> color, height, the grasp choice, the motion plan and the order planning.</p>
+<p><b>Still simplified:</b> the wrist camera has no lens defect and its mounting is known exactly; noise, friction and finger force were chosen by hand; stereo cameras are only in stage 19.</p>
+<p><b>Opening demo:</b> stored calibration and stored network, random orders, runs until you tap Controls.</p><!--selftest-->
+<div id="selftest"><p><b>Tests:</b> <button type="button" id="st-run">Run tests</button> Reload the page afterwards.</p><div id="st-out"></div>
+<p id="st-note"><b>Note, run time:</b> measured on a test machine: 2 CPU cores (Intel Xeon, 2.30 GHz), 7.8 GB RAM, no GPU (3D drawn by the CPU), Ubuntu 24.04, headless Chromium, window 390&times;750. Opening with the libraries already on disk: 3 s. Running the tests: 149 s. A device with a GPU gives different times.</p></div>
+<script>
+document.getElementById('st-run').onclick=async e=>{e.target.disabled=true;const out=document.getElementById('st-out');out.textContent='Running…';
+ const res=[],t0=performance.now(),check=(name,ok,got)=>res.push({name,ok:!!ok,got});
+ const until=async(f,max)=>{for(let i=0;i<max;i++){if(f())return true;await new Promise(r=>setTimeout(r));}return false;};
+ try{if(!window.sim)throw new Error('the simulation is still loading');
+await sim.calibrate();check('calibration finishes',/calibrated/i.test(document.getElementById('title').textContent),document.getElementById('title').textContent);
+sim.set({running:false,belt:.08});sim.set({running:true});await until(()=>{sim.advance(1);const c=sim.count();return c.right>=2;},60);const c=sim.count();
+check('at least 2 pieces reach the right place',c.right>=2,c.right+' right, '+c.missed+' missed');check('no piece in a wrong place',!(c.wrong>0),(c.wrong||0)+' wrong');
+ }catch(err){check('run without errors',false,err.message);}
+ const s=Math.round((performance.now()-t0)/1000), bad=res.filter(r=>!r.ok).length;window.selfresult={res,seconds:s};
+ out.textContent='';for(const r of res){const p=document.createElement('p');p.textContent=(r.ok?'PASS ':'FAIL ')+r.name+' ('+r.got+')';out.append(p);}
+ const p=document.createElement('p');p.textContent=(bad?bad+' test(s) failed':'All tests passed')+' in '+s+' s';out.append(p);e.target.disabled=false;};
+</script>
+<!--/selftest-->
+</details>
+</div>
+</div>
+<div id="thumbs"><div class="slot" id="slot1"></div><div class="slot" id="slot2"></div><div class="slot" id="slot3"></div><div class="slot" id="slot4"></div><div class="slot" id="slot5"></div><button id="ctl" disabled>Controls</button></div>
+<script src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script type="module">
+const $=id=>document.getElementById(id);
+const PI=Math.PI, clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), wrap=(a,p=2*PI)=>a-p*Math.round(a/p);
+const say=(t,x='')=>{$('title').textContent=t;$('text').textContent=x;};
+const DEMO={"fx": 484.369779349632, "fy": 484.1909271590864, "cx": 326.9321752846347, "cy": 173.27606412017124, "k1": 0.13595589617670548, "pose": [0.9996187169214591, -0.02056625121240643, 0.01842417138883406, 0, -0.021097802736962056, -0.9993527597747105, 0.029136647891315128, 0, 0.017813014903973346, -0.029514248114062346, -0.9994056261890328, 0, -0.3680883082449866, 0.012429690149081673, 0.574606911693059, 1.0000000000000002], "right": {"fx": 485.3080935163534, "fy": 485.40263812294944, "cx": 332.96735396357593, "cy": 172.89500894936714, "k1": 0.09478567457576072, "pose": [0.9992719609941556, -0.019872316251382006, -0.03256745334991489, 0, -0.018752501631868746, -0.9992343809425929, 0.03433650571651028, 0, -0.033224864987544865, -0.03370078617893418, -0.9988795549802194, 0, -0.28674813512867, 0.012831744879089897, 0.5729448095815319, 1]}, "beltZ": 0.04940000000000003, "sbias": 7.273235495486307e-07};
+
+// ================= delta geometry and inverse kinematics =================
+const SB=.12, RP=.045, LU=.2, LL=.42, HB=.62, TOOL=.07;
+const ROD_S=.02, TORQUE=6, PLAY=.25*PI/180;          // half rod spacing (m), motor torque limit (Nm), gear play (rad)
+const ARMS=[0,1,2].map(i=>{const f=PI/2+i*2*PI/3;return {u:[Math.cos(f),Math.sin(f),0],v:[-Math.sin(f),Math.cos(f),0],S:[SB*Math.cos(f),SB*Math.sin(f),HB]};});
+function ik(x,y,z){                                  // platform position -> three motor angles (positive = arm down)
+  const out=[];
+  for(const {u,v,S} of ARMS){
+    const d=[x+RP*u[0]-S[0], y+RP*u[1]-S[1], z-S[2]];
+    const a=d[0]*u[0]+d[1]*u[1], b=d[0]*v[0]+d[1]*v[1], c=d[2];
+    const K=(a*a+b*b+c*c+LU*LU-LL*LL)/(2*LU), M=Math.hypot(a,c);
+    if(Math.abs(K)>M)return null;
+    out.push(-Math.atan2(c,a)-Math.acos(K/M));
+  }
+  return out;
+}
+const elbow=(i,th)=>{const {u,S}=ARMS[i];return [S[0]+LU*Math.cos(th)*u[0], S[1]+LU*Math.cos(th)*u[1], S[2]-LU*Math.sin(th)];};
+
+// ================= the scene sizes =================
+const BELT={top:.05,half:.09,from:-.66,to:.36}, PIECE_H=.016, PIECE_TOP=BELT.top+PIECE_H;
+const SHAPES=['circle','square','triangle'];
+const BINS={circle:[-.07,.165],square:[.08,.165],triangle:[0,-.165]};
+const HOME=[0,0,.2], PICK_Z=PIECE_TOP+TOOL, HOVER_Z=PICK_Z+.05, PLACE_Z=.035+TOOL;
+
+const WEIGHTS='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';
+async function main(){
+say('Loading MuJoCo and Three.js (about 12 MB)…');
+const THREE=await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+const {default:loadMujoco}=await import('https://cdn.jsdelivr.net/npm/mujoco-js@0.0.7/dist/mujoco_wasm.js');
+const mj=await loadMujoco();
+say('Loading OpenCV.js (about 10 MB)…');
+let cv=window.cv;
+if(!cv)throw new Error('OpenCV.js did not load');
+if(!cv.Mat)cv=await new Promise(res=>cv.then(m=>{delete m.then;res(m);}));
+
+// ================= MuJoCo model: a real parallelogram delta, a moving belt and loose pieces =================
+const NP=18, PNOM=.008, CUPR=.011, JAW_MIN=.008, JAW_MAX=.033;                   // pieces per run, nominal half height, suction cup radius
+const INR={circle:.022,square:.0184,triangle:.0148};  // flat radius available to the cup
+const HALVES=[.006,.01,.015];                         // pieces are 12, 20 or 30 mm tall
+const TRAY={c:[0,.175],hx:.1,hy:.065};
+const SLOTXY=[-.062,0,.062].flatMap(x=>[[x,.146],[x,.204]]);
+const f4=a=>a.map(v=>v.toFixed(6)).join(' ');
+const home=ik(...HOME);
+const triVerts=h=>[0,1,2].flatMap(i=>{const a=2*PI*i/3,R=.022*1.35,x=R*Math.cos(a),y=R*Math.sin(a);return [[x,y,-h],[x,y,h]];}).map(f4).join('  ');
+const pieceInfo=Array.from({length:NP},(_,i)=>({shape:SHAPES[i%3],half:HALVES[Math.floor(i/3)%3],mass:.03+.17*((i*4)%NP)/(NP-1)}));
+function buildXML(){
+  const stat='contype="1" conaffinity="0"';
+  let x=`<mujoco><option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="5"><flag multiccd="enable"/></option><compiler angle="radian"/><asset>`;
+  pieceInfo.forEach((p,i)=>{if(p.shape==='triangle')x+=`<mesh name="tri${i}" vertex="${triVerts(p.half)}"/>`;});
+  x+=`</asset><default><geom contype="0" conaffinity="0"/></default><worldbody>
+  <geom type="box" size="0.8 0.6 0.05" pos="-0.1 0 -0.05" ${stat}/>`;
+  {const [bx,by]=TRAY.c, {hx,hy}=TRAY;x+=`<geom type="box" size="${hx} ${hy} 0.028" pos="${bx} ${by} -0.022" ${stat}/>`;
+    for(const [dx,dy,w,h] of [[0,hy+.002,hx+.005,.0025],[0,-hy-.002,hx+.005,.0025],[hx+.002,0,.0025,hy],[-hx-.002,0,.0025,hy]])x+=`<geom type="box" size="${w} ${h} 0.022" pos="${bx+dx} ${by+dy} 0.022" ${stat}/>`;}
+  ARMS.forEach(({u,v,S},i)=>{
+    const E=elbow(i,home[i]), P=[HOME[0]+RP*u[0],HOME[1]+RP*u[1],HOME[2]], rel=[E[0]-S[0],E[1]-S[1],E[2]-S[2]], rodv=[P[0]-E[0],P[1]-E[1],P[2]-E[2]];
+    x+=`<body name="up${i}" pos="${f4(S)}"><joint name="m${i}" type="hinge" axis="${f4(v)}" ref="${home[i].toFixed(6)}" damping="0.08" frictionloss="0.05" armature="0.012"/>
+    <geom type="capsule" size="0.012" fromto="0 0 0 ${f4(rel)}" mass="0.12"/>`;
+    for(const s of [ROD_S,-ROD_S])x+=`<body name="rod${i}${s>0?'a':'b'}" pos="${f4(rel.map((c,k)=>c+s*v[k]))}"><joint type="ball" damping="0.001" armature="0.0003"/>
+      <geom type="capsule" size="0.0055" fromto="0 0 0 ${f4(rodv)}" mass="0.022" ${stat}/></body>`;
+    x+=`</body>`;
+  });
+  x+=`<body name="plat" pos="${f4(HOME)}"><freejoint/><geom type="cylinder" size="${RP} 0.008" mass="0.15" ${stat}/>
+   <body name="wrist"><joint name="w" type="hinge" axis="0 0 1" damping="0.01" armature="0.001"/><geom type="cylinder" size="0.012 0.02" pos="0 0 -0.03" mass="0.05"/>
+   ${[1,-1].map(s=>`<body name="finger${s>0?'a':'b'}" pos="0 0 ${-TOOL}"><joint name="f${s>0?'a':'b'}" type="slide" axis="${s} 0 0" range="${JAW_MIN} ${JAW_MAX}" damping="4" armature="0.01"/>
+   <geom type="box" size="0.002 0.006 0.016" pos="${s*.002} 0 0.016" mass="0.012" contype="4" conaffinity="0" condim="4" friction="1.6 0.02 0.0001" solref="0.006 1"/></body>`).join('')}</body></body>
+  <body name="belt" pos="-0.15 0 ${BELT.top/2}"><joint type="slide" axis="1 0 0" armature="2000"/><geom type="box" size="0.51 ${BELT.half} ${BELT.top/2}" mass="1" friction="1 0.005 0.0001" ${stat}/></body>`;
+  pieceInfo.forEach((p,i)=>{
+    const g=p.shape==='circle'?`type="cylinder" size="0.022 ${p.half}"`:p.shape==='square'?`type="box" size="0.0184 0.0184 ${p.half}"`:`type="mesh" mesh="tri${i}"`;
+    x+=`<body name="pc${i}" pos="${3+.1*i} 3 1"><freejoint/><geom ${g} mass="${p.mass.toFixed(3)}" contype="2" conaffinity="7" friction="0.8 0.005 0.0001"/></body>`;
+  });
+  x+=`</worldbody><equality>`;
+  ARMS.forEach(({u,v},i)=>{const E=elbow(i,home[i]), P=[HOME[0]+RP*u[0],HOME[1]+RP*u[1],HOME[2]], a=f4([P[0]-E[0],P[1]-E[1],P[2]-E[2]]);
+    for(const s of ['a','b'])x+=`<connect body1="rod${i}${s}" body2="plat" anchor="${a}" solref="0.004 1" solimp="0.99 0.999 0.0001"/>`;});
+  x+=`</equality><actuator>${[0,1,2].map(i=>`<position joint="m${i}" kp="900" kv="28" forcerange="-${TORQUE} ${TORQUE}"/>`).join('')}<position joint="w" kp="2" kv="0.06" forcerange="-0.3 0.3"/>${['fa','fb'].map(j=>`<position joint="${j}" kp="500" forcerange="-3.5 3.5"/>`).join('')}</actuator></mujoco>`;
+  return x;
+}
+mj.FS.writeFile('/delta.xml',buildXML());
+const model=mj.MjModel.loadFromXML('/delta.xml'), data=new mj.MjData(model);
+const DT=model.opt.timestep;
+const Q={plat:27,wrist:34,jaw:35,belt:37,piece:i=>38+7*i}, V={belt:30,piece:i=>31+6*i}, B={plat:10,finger:12,piece:i=>15+i};
+for(let i=0;i<3;i++)data.ctrl[i]=home[i];
+data.qpos[Q.jaw]=data.qpos[Q.jaw+1]=data.ctrl[4]=data.ctrl[5]=.028;
+const jaw=()=>(data.qpos[Q.jaw]+data.qpos[Q.jaw+1])/2, setJaw=w=>{data.ctrl[4]=data.ctrl[5]=clamp(w,JAW_MIN,JAW_MAX);};
+mj.mj_forward(model,data);
+const platform=()=>[data.qpos[Q.plat],data.qpos[Q.plat+1],data.qpos[Q.plat+2]];
+const bodyPos=b=>[data.xpos[3*b],data.xpos[3*b+1],data.xpos[3*b+2]];
+const tool=()=>{const p=platform();return [p[0],p[1],p[2]-TOOL];};          // between the finger tips
+const wristAngle=()=>data.qpos[Q.wrist];
+const play=home.slice();                             // gear play: the motor shaft lags inside a small gap
+function command(p,w,lead){
+  const q=ik(p[0]+lead[0]*.03,p[1]+lead[1]*.03,p[2]+lead[2]*.03);
+  if(q)for(let i=0;i<3;i++){play[i]=clamp(play[i],q[i]-PLAY/2,q[i]+PLAY/2);data.ctrl[i]=play[i];}
+  data.ctrl[3]=w;
+}
+// ================= three.js scene =================
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x20242b);
+const mat=(c,o={})=>new THREE.MeshStandardMaterial({color:c,roughness:.7,...o});
+const add=(geo,m,p=[0,0,0],parent=scene)=>{const o=new THREE.Mesh(geo,m);o.position.set(...p);o.castShadow=o.receiveShadow=true;parent.add(o);return o;};
+const box=(x,y,z,m,p,parent)=>add(new THREE.BoxGeometry(x,y,z),m,p,parent);
+const hemi=new THREE.HemisphereLight(0xffffff,0x555a66,1.6);scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xffffff,1.1);sun.position.set(.4,-.5,1.2);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-.8,right:.8,top:.8,bottom:-.8});sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+box(1.6,1.2,.02,mat(0xb9bcc2),[-.1,0,-.01]);
+box(BELT.to-BELT.from,2*BELT.half,BELT.top,mat(0x3b3e44),[(BELT.to+BELT.from)/2,0,BELT.top/2]);
+const stripes=Array.from({length:17},()=>box(.006,2*BELT.half,.001,mat(0x555a62),[0,0,BELT.top+.0003]));
+function moveStripes(off){stripes.forEach((s,i)=>s.position.x=BELT.from+((i*.06+off)%1.02));}
+moveStripes(0);
+const shapeGeo=(k,r,h)=>{
+  if(k==='circle'){const g=new THREE.CylinderGeometry(r,r,h,40);g.rotateX(PI/2);return g;}
+  const s=new THREE.Shape(), n=k==='square'?4:3, R=r*(k==='square'?1.18:1.35);
+  for(let i=0;i<n;i++){const a=2*PI*i/n+(k==='square'?PI/4:0), p=[R*Math.cos(a),R*Math.sin(a)];i?s.lineTo(...p):s.moveTo(...p);}
+  const g=new THREE.ExtrudeGeometry(s,{depth:h,bevelEnabled:false});g.translate(0,0,-h/2);return g;
+};
+{const [x,y]=TRAY.c;box(2*TRAY.hx,2*TRAY.hy,.006,mat(0xe8e8e8),[x,y,.003]);
+  for(const [dx,dy,w,h] of [[0,TRAY.hy+.002,2*TRAY.hx+.01,.005],[0,-TRAY.hy-.002,2*TRAY.hx+.01,.005],[TRAY.hx+.002,0,.005,2*TRAY.hy],[-TRAY.hx-.002,0,.005,2*TRAY.hy]])box(w,h,.03,mat(0x8a8f98),[x+dx,y+dy,.015]);}
+for(const a of ARMS){const p=[a.u[0]*.36,a.u[1]*.36];add(new THREE.CylinderGeometry(.012,.012,HB+.03,16).rotateX(PI/2),mat(0x777d88),[p[0],p[1],(HB+.03)/2]);
+  const bar=box(.36-SB,.016,.016,mat(0x777d88),[a.u[0]*(.36+SB)/2,a.u[1]*(.36+SB)/2,HB+.02]);bar.rotation.z=Math.atan2(a.u[1],a.u[0]);}
+add(new THREE.CylinderGeometry(SB+.02,SB+.02,.03,48).rotateX(PI/2),mat(0x2f333b),[0,0,HB+.03]);
+const rodGeo=new THREE.CylinderGeometry(1,1,1,14);
+const rod=(r,c)=>add(rodGeo,mat(c,{roughness:.4,metalness:.3}));
+const Y=new THREE.Vector3(0,1,0), va=new THREE.Vector3(), vb=new THREE.Vector3();
+function between(o,a,b,r){va.set(...a);vb.set(...b).sub(va);const len=vb.length();o.position.copy(va).addScaledVector(vb,.5);o.scale.set(r,len,r);o.quaternion.setFromUnitVectors(Y,vb.normalize());}
+const upper=ARMS.map(()=>rod(.012,0xd8dbe0)), lower=ARMS.map(()=>[rod(.0055,0x30343c),rod(.0055,0x30343c)]);
+const motors=ARMS.map(a=>{const m=add(new THREE.CylinderGeometry(.03,.03,.05,24),mat(0x3f6fb0),a.S);m.quaternion.setFromUnitVectors(Y,new THREE.Vector3(...a.v));return m;});
+const plat=add(new THREE.CylinderGeometry(RP,RP,.016,40).rotateX(PI/2),mat(0x2f7de1));
+const head=new THREE.Group();scene.add(head);
+add(new THREE.CylinderGeometry(.01,.01,TOOL-.044,20).rotateX(PI/2),mat(0x444a55),[0,0,-(TOOL-.044)/2-.008],head);
+box(.072,.016,.008,mat(0x2a2e36),[0,0,-TOOL+.036],head);
+const fingers=[1,-1].map(k=>box(.004,.012,.032,mat(0x8f96a3,{metalness:.4}),[0,0,0],head));
+box(.012,.05,.008,mat(0xffd84d),[0,-.012,-.02],head);
+function drawRobot(){
+  const b=B.plat, q=new THREE.Quaternion(data.xquat[4*b+1],data.xquat[4*b+2],data.xquat[4*b+3],data.xquat[4*b]), P=platform(), v=new THREE.Vector3();
+  ARMS.forEach((a,i)=>{
+    const E=elbow(i,data.qpos[9*i]);between(upper[i],a.S,E,.012);
+    lower[i].forEach((o,k)=>{const s=k?-ROD_S:ROD_S;v.set(RP*a.u[0]+a.v[0]*s,RP*a.u[1]+a.v[1]*s,0).applyQuaternion(q);
+      between(o,[E[0]+a.v[0]*s,E[1]+a.v[1]*s,E[2]],[P[0]+v.x,P[1]+v.y,P[2]+v.z],.0055);});
+  });
+  fingers.forEach((f,i)=>{const k=i?-1:1;f.position.set(k*(data.qpos[Q.jaw+i]+.002),0,-TOOL+.016);});
+  plat.position.set(...P);plat.quaternion.copy(q);head.position.set(...P);head.rotation.set(0,0,wristAngle());
+}
+
+// ================= cameras =================
+const CW=640, CH=360, FY=CH/2/Math.tan(42*PI/360);
+const sensor=new THREE.WebGLRenderer({antialias:false,preserveDrawingBuffer:true});sensor.setPixelRatio(1);sensor.setSize(CW,CH,false);sensor.shadowMap.enabled=true;
+const CV_FLIP=new THREE.Matrix4().makeScale(1,-1,-1);
+const camera2d=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;};
+function makeCam(pos,at,up,fov=42){const c=new THREE.PerspectiveCamera(fov,CW/CH,.02,4);c.position.set(...pos);c.up.set(...up);c.lookAt(...at);c.updateMatrixWorld();return c;}
+// overhead camera: upstream of the robot frame. Its real pose and lens differ from the drawing values.
+const DRAWING={pos:[-.38,0,.56],at:[-.38,0,0]};
+const over=makeCam([-.364,.014,.575],[-.355,-.004,0],[.02,1,0]);
+const TRUE={fx:FY*1.035,fy:FY*1.035,cx:CW/2+9,cy:CH/2-7,k1:.11};
+over.setViewOffset(CW,CH,-(TRUE.cx-CW/2),-(TRUE.cy-CH/2),CW,CH);
+over.fov=2*Math.atan(CH/2/TRUE.fy)*180/PI;over.updateProjectionMatrix();
+const side=makeCam([.05,-.78,.36],[-.08,0,.14],[0,0,1],46);
+const wristCam=makeCam([0,0,0],[0,0,-1],[0,1,0],78);
+function undistort(xd,yd,k1){let x=xd,y=yd;for(let i=0;i<10;i++){const s=1+k1*(x*x+y*y);x=xd/s;y=yd/s;}return [x,y];}
+const mapX=new Float32Array(CW*CH), mapY=new Float32Array(CW*CH);
+for(let v=0;v<CH;v++)for(let u=0;u<CW;u++){const [x,y]=undistort((u-TRUE.cx)/TRUE.fx,(v-TRUE.cy)/TRUE.fy,TRUE.k1);mapX[v*CW+u]=x*TRUE.fx+TRUE.cx;mapY[v*CW+u]=y*TRUE.fy+TRUE.cy;}
+const mx=cv.matFromArray(CH,CW,cv.CV_32FC1,mapX), my=cv.matFromArray(CH,CW,cv.CV_32FC1,mapY);
+const half=new Float32Array(CW*CH/4), halfY=new Float32Array(CW*CH/4);
+for(let v=0;v<CH/2;v++)for(let u=0;u<CW/2;u++){const i=2*v*CW+2*u;half[v*CW/2+u]=mapX[i]/2;halfY[v*CW/2+u]=mapY[i]/2;}
+const hx=cv.matFromArray(CH/2,CW/2,cv.CV_32FC1,half), hy=cv.matFromArray(CH/2,CW/2,cv.CV_32FC1,halfY);
+const NOISE=new Int8Array(1<<18);for(let i=0;i<NOISE.length;i++)NOISE[i]=Math.round(5*Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random()));
+function noise(ctx,w,h){const im=ctx.getImageData(0,0,w,h), d=im.data;let k=(Math.random()*NOISE.length)|0;
+  for(let i=0;i<d.length;i+=4){const n=NOISE[k=(k+1)&(NOISE.length-1)];d[i]+=n;d[i+1]+=n;d[i+2]+=NOISE[(k+7777)&(NOISE.length-1)];}ctx.putImageData(im,0,0);}
+function picture(cam,ctx,w,h,lens,blur){              // what a camera sees: changing light, motion blur, lens defect, noise
+  hemi.intensity=1.6*(1+.22*Math.sin(simT/6)+.03*Math.sin(simT*31));
+  shoot(cam);ctx.drawImage(sensor.domElement,0,0,w,h);
+  if(blur&&beltV){const moving=pieces.filter(p=>p.state==='belt');moving.forEach(p=>p.mesh.position.x-=beltV*.012);
+    shoot(cam);ctx.globalAlpha=.5;ctx.drawImage(sensor.domElement,0,0,w,h);ctx.globalAlpha=1;moving.forEach(p=>p.mesh.position.x+=beltV*.012);}
+  hemi.intensity=1.6;
+  if(!lens){noise(ctx,w,h);return;}
+  const src=cv.matFromImageData(ctx.getImageData(0,0,w,h)), dst=new cv.Mat();
+  cv.remap(src,dst,w===CW?mx:hx,w===CW?my:hy,cv.INTER_LINEAR,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(dst.data),w,h),0,0);src.delete();dst.delete();
+  noise(ctx,w,h);
+}
+function placeWristCam(){aimWristCam(platform(),wristAngle());}
+
+// ================= camera model used by the robot (calibrated or not) =================
+let calib=null;                                       // {fx,fy,cx,cy,k1, pose: 3x4 camera-to-world}
+const poseOf=cam=>{cam.updateMatrixWorld();return cam.matrixWorld.clone().multiply(CV_FLIP);};
+const guess=()=>({fx:FY,fy:FY,cx:CW/2,cy:CH/2,k1:0,pose:poseOf(makeCam(DRAWING.pos,DRAWING.at,[0,1,0]))});
+const model_=()=>calib||guess();
+function rayToPlane(u,v,z,m){                         // pixel -> point on the horizontal plane at height z
+  const [x,y]=undistort((u-m.cx)/m.fx,(v-m.cy)/m.fy,m.k1);
+  const o=new THREE.Vector3().setFromMatrixPosition(m.pose), d=new THREE.Vector3(x,y,1).applyMatrix4(m.pose).sub(o);
+  const t=(z-o.z)/d.z;return [o.x+t*d.x,o.y+t*d.y];
+}
+function project(p,m,inv){const q=new THREE.Vector3(...p).applyMatrix4(inv), x=q.x/q.z, y=q.y/q.z, k=1+m.k1*(x*x+y*y);return [x*k*m.fx+m.cx,y*k*m.fy+m.cy];}
+
+// ================= colored blobs (pieces, calibration dots) =================
+const work2d=camera2d(CW,CH).getContext('2d',{willReadFrequently:true});
+function blobs(minArea){
+  const src=cv.matFromImageData(work2d.getImageData(0,0,CW,CH)), rgb=new cv.Mat(), hsv=new cv.Mat(), mask=new cv.Mat(CH,CW,cv.CV_8UC1);
+  cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+  const d=hsv.data, md=mask.data;for(let i=0;i<CW*CH;i++)md[i]=d[3*i+1]>115&&d[3*i+2]>45?255:0;
+  const kern=cv.Mat.ones(3,3,cv.CV_8U);cv.morphologyEx(mask,mask,cv.MORPH_OPEN,kern);kern.delete();
+  const cs=new cv.MatVector(), h=new cv.Mat(), out=[];
+  cv.findContours(mask,cs,h,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_NONE);
+  for(let i=0;i<cs.size();i++){
+    const c=cs.get(i), area=cv.contourArea(c);
+    if(area>minArea){
+      const r=cv.boundingRect(c), M=cv.moments(c), pts=[];
+      for(let k=0;k<c.data32S.length;k+=2)pts.push([c.data32S[k],c.data32S[k+1]]);
+      out.push({area,pts,u:M.m10/M.m00,v:M.m01/M.m00,edge:r.x<=2||r.y<=2||r.x+r.width>=CW-2||r.y+r.height>=CH-2});
+    }
+    c.delete();
+  }
+  src.delete();rgb.delete();hsv.delete();mask.delete();cs.delete();h.delete();
+  return out;
+}
+
+// ================= calibration: nothing about the board is given to the solver =================
+const board=new THREE.Group();board.visible=false;scene.add(board);
+box(.3,.2,.004,mat(0xf4f4f4),[0,0,-.002],board);
+const DOTS=[];
+for(let j=0;j<4;j++)for(let i=0;i<5;i++){const p=[-.11+.055*i,.066-.044*j,0];DOTS.push(p);add(new THREE.CircleGeometry(.008,24),new THREE.MeshBasicMaterial({color:0x1040d0}),[p[0],p[1],.0006],board);}
+const POSES=[[[-.38,0,.09],0,.06],[[-.38,.01,.14],.05,.42],[[-.39,-.01,.17],.4,.02],[[-.37,0,.12],-.34,-.3],[[-.38,0,.13],.1,-.4]];
+function solve(A,b){const n=b.length;for(let i=0;i<n;i++){let p=i;for(let r=i+1;r<n;r++)if(Math.abs(A[r][i])>Math.abs(A[p][i]))p=r;[A[i],A[p]]=[A[p],A[i]];[b[i],b[p]]=[b[p],b[i]];
+  for(let r=i+1;r<n;r++){const f=A[r][i]/A[i][i];for(let c=i;c<n;c++)A[r][c]-=f*A[i][c];b[r]-=f*b[i];}}
+  const x=Array(n).fill(0);for(let i=n-1;i>=0;i--){let s=b[i];for(let c=i+1;c<n;c++)s-=A[i][c]*x[c];x[i]=s/A[i][i];}return x;}
+function pnp(obj,img,m){                             // board pose in front of a camera (OpenCV), returns board -> camera
+  const O=cv.matFromArray(obj.length,1,cv.CV_32FC3,obj.flat()), I=cv.matFromArray(img.length,1,cv.CV_32FC2,img.flat());
+  const K=cv.matFromArray(3,3,cv.CV_64F,[m.fx,0,m.cx,0,m.fy,m.cy,0,0,1]), D=cv.matFromArray(5,1,cv.CV_64F,[m.k1,0,0,0,0]);
+  const r=new cv.Mat(), t=new cv.Mat(), R=new cv.Mat();cv.solvePnP(O,I,K,D,r,t,false,cv.SOLVEPNP_ITERATIVE);cv.Rodrigues(r,R);
+  const a=R.data64F, b=t.data64F, M=new THREE.Matrix4().set(a[0],a[1],a[2],b[0], a[3],a[4],a[5],b[1], a[6],a[7],a[8],b[2], 0,0,0,1);
+  [O,I,K,D,r,t,R].forEach(x=>x.delete());return M;
+}
+async function fitLens(views){                        // fits the lens AND the unknown pose of every board picture together
+  const g={fx:FY,fy:FY,cx:CW/2,cy:CH/2,k1:0};
+  let p=[g.fx,g.fy,g.cx,g.cy,0];
+  const q0=[];
+  for(const img of views){const M=pnp(DOTS,img,g), t=new THREE.Vector3(), q=new THREE.Quaternion();M.decompose(t,q,new THREE.Vector3());q0.push(q);p.push(0,0,0,t.x,t.y,t.z);}
+  const res=(p,k)=>{const o=5+6*k, r=new THREE.Vector3(p[o],p[o+1],p[o+2]), a=r.length(), q=new THREE.Quaternion().setFromAxisAngle(a?r.divideScalar(a):new THREE.Vector3(1,0,0),a).multiply(q0[k]);
+    const v=new THREE.Vector3(), out=[];DOTS.forEach((d,i)=>{v.set(...d).applyQuaternion(q);v.x+=p[o+3];v.y+=p[o+4];v.z+=p[o+5];const x=v.x/v.z,y=v.y/v.z,s=1+p[4]*(x*x+y*y);
+      out.push(x*s*p[0]+p[2]-views[k][i][0], y*s*p[1]+p[3]-views[k][i][1]);});return out;};
+  const all=p=>views.flatMap((_,k)=>res(p,k));
+  const step=p.map((_,i)=>i<4?.5:i===4?1e-4:1e-5);
+  let r=all(p), cost=r.reduce((s,v)=>s+v*v,0), lam=1e-2;
+  for(let it=0;it<60;it++){
+    const J=step.map((h,k)=>{const q=p.slice();q[k]+=h;return all(q).map((v,i)=>(v-r[i])/h);});
+    const A=J.map(a=>J.map(b=>a.reduce((s,v,i)=>s+v*b[i],0))), g_=J.map(a=>-a.reduce((s,v,i)=>s+v*r[i],0));
+    A.forEach((row,i)=>row[i]*=1+lam);
+    const d=solve(A,g_), q=p.map((v,i)=>v+d[i]), rq=all(q), c=rq.reduce((s,v)=>s+v*v,0);
+    if(c<cost){const done=cost-c<1e-4;p=q;r=rq;cost=c;lam*=.3;if(done)break;}else lam*=8;
+    await wait(0);
+  }
+  return {intr:{fx:p[0],fy:p[1],cx:p[2],cy:p[3],k1:p[4]},rms:Math.sqrt(cost/(20*views.length))};
+}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+let calibrating=false, calibBelt=false, touch=null;
+function calibControl(dt){
+  setJaw(.02);
+  if(touch){touch.t+=dt;const u=ease(Math.min(1,touch.t/touch.T)), p=touch.from.map((v,i)=>v+(touch.to[i]-v)*u);command(p,0,[0,0,0]);last=p;
+    if(touch.t>=touch.T+.15){const d=touch.done;touch=null;d();}}
+  else command(last,0,[0,0,0]);
+}
+const goTo=(to,T)=>new Promise(done=>{touch={from:[...last],to,T,t:0,done};});
+function dots(cam=over){
+  picture(cam,work2d,CW,CH,true,true);
+  const found=blobs(30).filter(b=>!b.edge);
+  if(found.length!==20)throw new Error(`saw ${found.length} of 20 dots`);
+  found.sort((a,b)=>a.v-b.v);
+  return [0,1,2,3].flatMap(j=>found.slice(5*j,5*j+5).sort((a,b)=>a.u-b.u)).map(b=>[b.u,b.v]);
+}
+async function calibrate(){
+  if(calibrating)return null;calibrating=true;calibBelt=false;const wasRunning=running;running=false;resetPieces();last=[...HOME];buttons();
+  try{
+    board.visible=true;const views=[];
+    for(let k=0;k<POSES.length;k++){
+      const [p,rx,ry]=POSES[k];board.position.set(...p);board.rotation.set(rx,ry,0);board.updateMatrixWorld();
+      say(`Calibration 1 of 3: lens, picture ${k+1} of ${POSES.length}`,'The board is held at unknown angles. The software sees only the dots.');
+      await wait(700);views.push(dots());
+    }
+    say('Calibration 1 of 3: fitting the lens','Lens values and all board poses are solved together.');await wait(50);
+    const {intr,rms}=await fitLens(views);
+        // 2: the board lies on the belt at a position nobody measured
+    board.position.set(-.38+rnd(-.03,.03),rnd(-.01,.01),BELT.top+.004);board.rotation.set(0,0,rnd(-.05,.05));board.updateMatrixWorld();
+    say('Calibration 2 of 3: board on the belt','The camera takes a picture and the belt sensor is read.');await wait(900);
+    const img=dots(), enc0=encoder(), x0=board.position.x, t0=travel;
+    say('Calibration 2 of 3: moving the board to the robot','The belt sensor measures the distance.');calibBelt=true;
+    while(travel-t0<.38){board.position.x=x0+(travel-t0);await wait(20);}
+    calibBelt=false;board.position.x=x0+(travel-t0);board.updateMatrixWorld();await wait(200);
+    const shift=encoder()-enc0;
+    // 3: the robot touches three dots; its own motor readings give their positions
+    const ids=[0,4,15], got=[];
+    for(const [n,i] of ids.entries()){
+      say(`Calibration 3 of 3: touching dot ${n+1} of 3`,'This imitates an operator jogging the tool onto a dot.');
+      const w=new THREE.Vector3(...DOTS[i]).applyMatrix4(board.matrixWorld);
+      const aim=[w.x+.0004*gauss(),w.y+.0004*gauss(),w.z+TOOL];
+      await goTo([aim[0],aim[1],aim[2]+.04],.7);await goTo(aim,.4);got.push(aim);await goTo([aim[0],aim[1],aim[2]+.04],.3);
+    }
+    await goTo(HOME,.7);
+    // board -> robot: rotation about z and translation that best fit the three touched dots
+    const mean=a=>[0,1,2].map(k=>a.reduce((s,p)=>s+p[k],0)/a.length), md=mean(ids.map(i=>DOTS[i])), mg=mean(got);
+    let sc=0,ss=0;ids.forEach((i,n)=>{const ax=DOTS[i][0]-md[0],ay=DOTS[i][1]-md[1],bx=got[n][0]-mg[0],by=got[n][1]-mg[1];sc+=ax*bx+ay*by;ss+=ax*by-ay*bx;});
+    const th=Math.atan2(ss,sc), c=Math.cos(th), s=Math.sin(th);
+    const obj=DOTS.map(d=>{const x=d[0]-md[0],y=d[1]-md[1];return [mg[0]+c*x-s*y-shift, mg[1]+s*x+c*y, mg[2]-TOOL];});
+    const before=guess();calib={...intr,pose:pnp(obj,img,intr).invert()};
+    calib.beltZ=obj.reduce((s,p)=>s+p[2],0)/obj.length-.0046;                 // the board is 4.6 mm thick
+    const where=m=>new THREE.Vector3().setFromMatrixPosition(m.pose), truth=where({pose:poseOf(over)}), top=BELT.top+.02;
+    const beltErr=m=>{let s=0,n=0;const inv=poseOf(over).invert();for(let x=-.5;x<=-.24;x+=.065)for(let y=-.06;y<=.061;y+=.04){
+      const [u,v]=project([x,y,top],TRUE,inv), q=rayToPlane(u,v,top,m);s+=Math.hypot(q[0]-x,q[1]-y);n++;}return 1000*s/n;};
+    $('caltable').innerHTML=`<tr><th>Camera</th><th>Before</th><th>Calibrated</th></tr>
+      <tr><td>Position error (mm)</td><td>${(1000*where(before).distanceTo(truth)).toFixed(1)}</td><td>${(1000*where(calib).distanceTo(truth)).toFixed(1)}</td></tr>
+      <tr><td>Error on the belt (mm)</td><td>${beltErr(before).toFixed(1)}</td><td>${beltErr(calib).toFixed(1)}</td></tr>`;
+    say('Camera calibrated',`Lens fit error (RMS): ${rms.toFixed(2)} pixels.`);
+    return {rms,err:beltErr(calib)};
+  }catch(err){say('Calibration failed: '+(err?.message||err));console.error(err);return null;}
+  finally{board.visible=false;calibrating=false;calibBelt=false;touch=null;running=wasRunning;tracks=[];pending=[];seen=[];buttons();}
+}
+// ================= depth camera =================
+const beltZ=()=>calib?.beltZ??BELT.top;
+let leftPix=null, depthZ=null;
+const depth2d=camera2d(CW/2,CH/2).getContext('2d',{willReadFrequently:true});
+const depthMat=new THREE.ShaderMaterial({vertexShader:'varying float z;void main(){vec4 m=modelViewMatrix*vec4(position,1.0);z=-m.z;gl_Position=projectionMatrix*m;}',
+  fragmentShader:'varying float z;void main(){float d=floor(z*20000.0+0.5);gl_FragColor=vec4(floor(d/256.0)/255.0,mod(d,256.0)/255.0,0.0,1.0);}'});
+function takeDepth(){
+  const bg=scene.background;scene.background=new THREE.Color(0);scene.overrideMaterial=depthMat;
+  sensor.render(scene,over);depth2d.drawImage(sensor.domElement,0,0,CW/2,CH/2);scene.overrideMaterial=null;scene.background=bg;
+  const src=cv.matFromImageData(depth2d.getImageData(0,0,CW/2,CH/2)), dst=new cv.Mat();
+  cv.remap(src,dst,hx,hy,cv.INTER_NEAREST,cv.BORDER_CONSTANT,new cv.Scalar(0,0,0,255));
+  const d=dst.data, bias=.0008*gauss();depthZ=depthZ||new Float32Array(CW*CH/4);
+  let k=(Math.random()*NOISE.length)|0;
+  for(let i=0;i<depthZ.length;i++){const raw=d[4*i]*256+d[4*i+1];k=(k+1)&(NOISE.length-1);
+    depthZ[i]=!raw||Math.random()<.02?0:raw/20000+bias+.0004*NOISE[k];}
+  src.delete();dst.delete();
+}
+// ================= top view of the belt, built from the depth and color images =================
+const GX=-.64, GY=-.08, CELL=.0025, GW=188, GH=64;
+function topView(m){
+  const h=new Float32Array(GW*GH).fill(-1), rgb=new Uint8Array(GW*GH*3), o=m.pose.elements, L=leftPix.data;
+  for(let v=0;v<CH/2;v++)for(let u=0;u<CW/2;u++){
+    const d=depthZ[v*CW/2+u];if(!d)continue;
+    const [x,y]=undistort((2*u-m.cx)/m.fx,(2*v-m.cy)/m.fy,m.k1);
+    const wx=(o[0]*x+o[4]*y+o[8])*d+o[12], wy=(o[1]*x+o[5]*y+o[9])*d+o[13], wz=(o[2]*x+o[6]*y+o[10])*d+o[14];
+    const i=Math.floor((wx-GX)/CELL), j=Math.floor((wy-GY)/CELL);if(i<0||j<0||i>=GW||j>=GH)continue;
+    const c=j*GW+i, z=wz-beltZ();
+    if(z>h[c]){h[c]=z;const p=4*(2*v*CW+2*u);rgb[3*c]=L[p];rgb[3*c+1]=L[p+1];rgb[3*c+2]=L[p+2];}
+  }
+  const out=h.slice();                                 // fill small holes from the neighbours
+  for(let j=0;j<GH;j++)for(let i=0;i<GW;i++){const c=j*GW+i;if(h[c]>-.9)continue;let best=0,from=-1;
+    for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){const a=i+di,b=j+dj;if(a>=0&&b>=0&&a<GW&&b<GH&&h[b*GW+a]>best){best=h[b*GW+a];from=b*GW+a;}}
+    out[c]=Math.max(0,best);if(from>=0)for(let k=0;k<3;k++)rgb[3*c+k]=rgb[3*from+k];}
+  return {h:out,rgb};
+}
+// ================= the learned detector: a small fully convolutional network =================
+// input: heights seen from above (2.5 mm cells). output (5 mm cells): 3 "a piece centre is here" maps + 4 angle maps
+const SPEC=[[5,1,12,2],[3,12,20,1],[3,20,24,1],[3,24,24,1],[3,24,32,1],[1,32,7,1]];   // size, in, out, stride
+let weights=null, netReady=false, training=false;
+function newWeights(){return SPEC.flatMap(([k,i,o],n)=>[tf.variable(tf.randomNormal([k,k,i,o],0,Math.sqrt(2/(k*k*i)))),tf.variable(n===SPEC.length-1?tf.tensor1d([-4,-4,-4,0,0,0,0]):tf.zeros([o]))]);}
+function forward(x){
+  SPEC.forEach(([k,i,o,s],n)=>{x=tf.conv2d(x,weights[2*n],s,'same').add(weights[2*n+1]);if(n<SPEC.length-1)x=tf.relu(x);});
+  return x;
+}
+const PR={circle:.022,square:.02602,triangle:.0297};  // centre-to-corner sizes
+function inShape(shape,a,dx,dy){
+  const r2=dx*dx+dy*dy, R=PR[shape];if(shape==='circle')return r2<R*R;if(r2>R*R)return false;
+  const n=shape==='square'?4:3, inner=R*Math.cos(PI/n);
+  for(let k=0;k<n;k++){const f=a+2*PI*(k+.5)/n;if(dx*Math.cos(f)+dy*Math.sin(f)>inner)return false;}return true;
+}
+const TN=48, TM=24;
+function example(x,y,w){                              // one synthetic training picture: random pieces, noise, holes, side walls
+  const list=[], n=1+Math.floor(Math.random()*4);
+  for(let k=0;k<n;k++){
+    let cx=rnd(.005,.115), cy=rnd(.005,.115);
+    if(k&&Math.random()<.6){const b=list[Math.floor(Math.random()*k)], d=Math.random()<.35?rnd(.012,.025):rnd(.045,.065), t=rnd(-PI,PI);cx=b.cx+d*Math.cos(t);cy=b.cy+d*Math.sin(t);}
+    const under=list.filter(b=>Math.hypot(b.cx-cx,b.cy-cy)<.035).reduce((m,b)=>Math.max(m,b.top),0);
+    list.push({cx,cy,shape:SHAPES[Math.floor(Math.random()*3)],a:rnd(-PI,PI),top:under+[.012,.02,.03][Math.floor(Math.random()*3)],sx:rnd(-.005,.005),sy:rnd(-.002,.002),seen:0,all:0});
+  }
+  const map=new Float32Array(TN*TN), who=new Int8Array(TN*TN).fill(-1), noise=rnd(.0003,.0016), tilt=rnd(-.002,.002);
+  list.forEach((p,k)=>{for(let j=0;j<TN;j++)for(let i=0;i<TN;i++){const c=j*TN+i, dx=i*CELL-p.cx, dy=j*CELL-p.cy;
+    if(inShape(p.shape,p.a,dx,dy)){p.all++;if(p.top>map[c]){map[c]=p.top;who[c]=k;}}
+    else if(inShape(p.shape,p.a,dx-p.sx,dy-p.sy)&&p.top*.5>map[c]){map[c]=p.top*rnd(.2,.9);}}});
+  who.forEach(k=>{if(k>=0)list[k].seen++;});
+  for(let c=0;c<TN*TN;c++)x.push(Math.min(1.5,Math.max(0,map[c]+noise*gauss()+tilt*(c%TN)/TN)/.04)*(Math.random()<.01?0:1));
+  const t=new Float32Array(TM*TM*7), m=new Float32Array(TM*TM);
+  for(const p of list){if(p.seen<p.all*.6||p.cx<0||p.cy<0||p.cx>=.12||p.cy>=.12)continue;
+    const s=SHAPES.indexOf(p.shape), u=p.cx/(2*CELL), v=p.cy/(2*CELL);
+    for(let j=0;j<TM;j++)for(let i=0;i<TM;i++){const d2=(i+.25-u)**2+(j+.25-v)**2, c=j*TM+i;
+      if(d2<6){t[7*c+s]=Math.max(t[7*c+s],Math.exp(-d2/1.4));}
+      if(d2<2.3){m[c]=1;t[7*c+3]=Math.cos(4*p.a);t[7*c+4]=Math.sin(4*p.a);t[7*c+5]=Math.cos(3*p.a);t[7*c+6]=Math.sin(3*p.a);}}
+  }
+  for(const v of t)y.push(v);for(const v of m)w.push(v);
+}
+async function train(steps,report){
+  training=true;netReady=false;weights?.forEach(v=>v.dispose());weights=newWeights();
+  const opt=tf.train.adam(.008), B=8;let loss=0;
+  for(let it=0;it<steps;it++){
+    if(it===Math.floor(steps*.6))opt.learningRate=.003;
+    if(it===Math.floor(steps*.85))opt.learningRate=.001;
+    const x=[],y=[],w=[];for(let b=0;b<B;b++)example(x,y,w);
+    const L=tf.tidy(()=>opt.minimize(()=>{
+      const out=forward(tf.tensor4d(x,[B,TN,TN,1])), Y=tf.tensor4d(y,[B,TM,TM,7]), W=tf.tensor4d(w,[B,TM,TM,1]);
+      const z=out.slice([0,0,0,0],[B,TM,TM,3]), t=Y.slice([0,0,0,0],[B,TM,TM,3]);
+      const bce=tf.relu(z).sub(z.mul(t)).add(tf.softplus(tf.neg(tf.abs(z)))).mul(t.mul(12).add(1)).mean();
+      const ang=out.slice([0,0,0,3],[B,TM,TM,4]).sub(Y.slice([0,0,0,3],[B,TM,TM,4])).square().mul(W).sum().div(W.sum().mul(4).add(1));
+      return bce.mul(10).add(ang);
+    },true,weights));
+    loss+=(await L.data())[0];L.dispose();
+    if((it+1)%25===0){report?.(it+1,steps,loss/25);loss=0;await tf.nextFrame();}
+  }
+  opt.dispose();training=false;netReady=true;
+}
+function saveWeights(){const all=[];for(const v of weights)all.push(...v.dataSync());const b=new Uint8Array(new Float32Array(all).buffer);let s='';for(const c of b)s+=String.fromCharCode(c);return btoa(s);}
+function loadWeights(txt){
+  const s=atob(txt), b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);const f=new Float32Array(b.buffer);let k=0;
+  weights=newWeights().map(v=>{const n=v.size, t=tf.variable(tf.tensor(f.slice(k,k+n),v.shape));v.dispose();k+=n;return t;});netReady=true;
+}
+function detectNet(view){
+  const OW=GW/2, OH=GH/2;
+  const out=tf.tidy(()=>{const x=tf.tensor4d(Float32Array.from(view.h,v=>Math.min(1.5,Math.max(0,v)/.04)),[1,GH,GW,1]);const o=forward(x);
+    return tf.concat([tf.sigmoid(o.slice([0,0,0,0],[1,OH,OW,3])),o.slice([0,0,0,3],[1,OH,OW,4])],3);}).dataSync();
+  const peaks=[], score=c=>Math.max(out[7*c],out[7*c+1],out[7*c+2]);
+  for(let j=0;j<OH;j++)for(let i=0;i<OW;i++){const c=j*OW+i, v=score(c);if(v<.45)continue;
+    let top=true;for(let dj=-2;dj<=2&&top;dj++)for(let di=-2;di<=2;di++){const a=i+di,b=j+dj;if((di||dj)&&a>=0&&b>=0&&a<OW&&b<OH){const w=score(b*OW+a);if(w>v||(w===v&&(dj<0||(!dj&&di<0)))){top=false;break;}}}
+    if(!top)continue;
+    let sx=0,sy=0,sw=0;for(let dj=-1;dj<=1;dj++)for(let di=-1;di<=1;di++){const a=i+di,b=j+dj;if(a>=0&&b>=0&&a<OW&&b<OH){const w=score(b*OW+a)**3;sx+=w*a;sy+=w*b;sw+=w;}}
+    const s=[0,1,2].reduce((b,k)=>out[7*c+k]>out[7*c+b]?k:b,0), shape=SHAPES[s];
+    const angle=shape==='square'?Math.atan2(out[7*c+4],out[7*c+3])/4:shape==='triangle'?Math.atan2(out[7*c+6],out[7*c+5])/3:0;
+    peaks.push({x:GX+(2*sx/sw+1)*CELL,y:GY+(2*sy/sw+1)*CELL,shape,angle,score:v});
+  }
+  return peaks.filter((p,i)=>!peaks.some((q,j)=>j!==i&&Math.hypot(p.x-q.x,p.y-q.y)<.018&&(q.score>p.score||(q.score===p.score&&j<i))));
+}
+// ================= belt, belt sensor, pieces and suction =================
+const COLORS={red:0xe0312f,blue:0x1f6fe0,green:0x1fa84a}, CNAMES=Object.keys(COLORS);
+let order=[{n:2,color:'red',shape:'circle'},{n:1,color:'blue',shape:'square'}], orderDoneAt=null, slot=0;
+const resetOrder=()=>{order.forEach(o=>o.done=o.claim=0);orderDoneAt=null;slot=0;};
+function randomOrder(){
+  order=[];for(let k=0;k<3;k++){const c=CNAMES[Math.floor(Math.random()*3)], s=SHAPES[Math.floor(Math.random()*3)], o=order.find(o=>o.color===c&&o.shape===s);o?o.n++:order.push({n:1,color:c,shape:s});}
+}
+resetOrder();
+const pieces=pieceInfo.map((info,i)=>{const mesh=add(shapeGeo(info.shape,.022,2*info.half),mat(0xffffff));mesh.visible=false;return {...info,i,mesh,state:'off',t:0};});
+let tracks=[], belt=.08, running=false, simT=0, nextAt=0, travel=0, beltV=0;
+const encoder=()=>Math.round(travel*1.003/.0005)*.0005;          // 0.5 mm steps and a 0.3 % scale error
+const count={made:0,picked:0,right:0,wrong:0,missed:0,dropped:0,failed:0,orders:0};
+let errSum=0, errN=0, encV=0, encLast=0, encT=0;
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const gauss=()=>Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*PI*Math.random());
+function place(p,pos,yaw){
+  const q=Q.piece(p.i), v=V.piece(p.i);
+  [...pos,Math.cos(yaw/2),0,0,Math.sin(yaw/2)].forEach((x,k)=>data.qpos[q+k]=x);for(let k=0;k<6;k++)data.qvel[v+k]=0;
+}
+const park=p=>{p.state='off';p.mesh.visible=false;place(p,[3+.1*p.i,3,1],0);};
+const pos=p=>bodyPos(B.piece(p.i));
+function spawn(){
+  const free=pieces.filter(p=>p.state==='off');if(!free.length)return;
+  let p=free[Math.floor(Math.random()*free.length)];
+  const need=order.filter(o=>o.done+o.claim<o.n), want=need.length&&Math.random()<.45?need[Math.floor(Math.random()*need.length)]:null;   // feeder setting
+  if(want){const match=free.filter(q=>q.shape===want.shape);if(match.length)p=match[Math.floor(Math.random()*match.length)];}
+  p.state='belt';p.lost=false;p.item=null;p.mesh.visible=true;p.color=want&&p.shape===want.shape?want.color:CNAMES[Math.floor(Math.random()*3)];p.mesh.material.color.set(COLORS[p.color]);
+  place(p,[BELT.from+.05,rnd(-.045,.045),BELT.top+p.half+.001],rnd(-PI,PI));mj.mj_forward(model,data);count.made++;
+}
+function resetPieces(){
+  pieces.forEach(park);tracks=[];pending=[];job=null;held=null;setJaw(.028);nextAt=simT;
+  Object.keys(count).forEach(k=>count[k]=0);errSum=errN=0;resetOrder();resetCompare();
+  mj.mj_forward(model,data);
+}
+function beltStep(dt,on){                            // the belt surface really moves and drags the pieces by friction
+  beltV=on?belt*(1+.03*Math.sin(2*PI*simT/5)+.01*Math.sin(2*PI*simT/.7)):0;
+  travel+=beltV*dt;data.qpos[Q.belt]=0;data.qvel[V.belt]=beltV;
+}
+let held=null;                                       // bookkeeping only: the fingers really hold the piece by friction
+function watchGrip(){
+  if(!held)return;const p=held.p, o=pos(p), c=tool();
+  if(Math.hypot(o[0]-c[0],o[1]-c[1])>.035||o[2]<c[2]-.03){
+    if(!held.releasing)count.dropped++;p.state='falling';p.t=simT;held=null;}
+}
+const yawOf=p=>{const b=B.piece(p.i);return Math.atan2(data.xmat[9*b+3],data.xmat[9*b]);};
+function companion(a){                              // mixed piles: a second piece touching the first, or partly on top
+  const free=pieces.filter(q=>q.state==='off');if(!free.length)return;const q=free[Math.floor(Math.random()*free.length)], o=pos(a);
+  const top=Math.random()<.35, dir=rnd(-PI,PI), d=top?rnd(.012,.022):rnd(.047,.062);
+  let x=o[0]+d*Math.cos(dir), y=o[1]+d*Math.sin(dir);if(Math.abs(y)>.055){y=o[1]-d*Math.sin(dir);}
+  q.state='belt';q.lost=false;q.item=null;q.mesh.visible=true;q.color=CNAMES[Math.floor(Math.random()*3)];q.mesh.material.color.set(COLORS[q.color]);
+  place(q,[x,clamp(y,-.062,.062),top?o[2]+a.half+q.half+.001:BELT.top+q.half+.001],rnd(-PI,PI));mj.mj_forward(model,data);count.made++;
+}
+function movePieces(){
+  if(running&&simT>=nextAt){const before=new Set(pieces.filter(p=>p.state==='belt'));spawn();
+    const fresh=pieces.find(p=>p.state==='belt'&&!before.has(p)), two=Math.random()<.4;if(fresh&&two)companion(fresh);
+    nextAt=simT+(two?.27:.17)/belt*rnd(1,1.25);}
+  for(const p of pieces){
+    if(p.state==='off'){place(p,[3+.1*p.i,3,1],0);continue;}
+    const o=pos(p);
+    if(p.state==='belt'){
+      if(o[0]>.2&&!p.lost){p.lost=true;if(order.some(i=>i.color===p.color&&i.shape===p.shape&&i.done+i.claim<i.n))count.missed++;}
+      if(o[0]>BELT.to-.02||o[2]<.03){p.lost=false;park(p);}
+    }else if(p.state==='falling'&&simT-p.t>.8){       // where did it come to rest?
+      const inTray=Math.abs(o[0]-TRAY.c[0])<TRAY.hx&&Math.abs(o[1]-TRAY.c[1])<TRAY.hy&&o[2]<.12;
+      if(inTray){p.state='binned';p.item&&p.item.color===p.color&&p.item.shape===p.shape?count.right++:count.wrong++;}
+      else{if(p.item){p.item.done--;p.item=null;}if(o[2]<.03||o[0]>.3)park(p);else p.state='belt';}
+    }
+  }
+}
+function orderCheck(){
+  if(orderDoneAt===null){
+    if(order.every(o=>o.done>=o.n)&&!pieces.some(p=>p.state==='falling'||p.state==='held')&&!job){orderDoneAt=simT;count.orders++;}
+  }else if(simT-orderDoneAt>3){pieces.filter(p=>p.state==='binned').forEach(park);if(demo)randomOrder();resetOrder();mj.mj_forward(model,data);}
+}
+function drawPieces(){for(const p of pieces)if(p.state!=='off'){const b=B.piece(p.i);p.mesh.position.set(...pos(p));
+  p.mesh.quaternion.set(data.xquat[4*b+1],data.xquat[4*b+2],data.xquat[4*b+3],data.xquat[4*b]);}}
+// ================= detection: the network or the rules, then tracking with the belt sensor =================
+let seen=[], detectAt=0, pending=[], detector='network', lastView=null;
+const LATENCY=.08;
+function clip(sub,con){
+  const area=p=>p.reduce((s,a,i)=>{const b=p[(i+1)%p.length];return s+a[0]*b[1]-b[0]*a[1];},0);
+  const dir=Math.sign(area(con))||1;let out=sub;
+  for(let i=0;i<con.length&&out.length;i++){const a=con[i],b=con[(i+1)%con.length];
+    const side=p=>dir*((b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]));
+    const next=[];out.forEach((p,k)=>{const q=out[(k+1)%out.length],sp=side(p),sq=side(q);if(sp>=0)next.push(p);if(sp*sq<0){const u=sp/(sp-sq);next.push([p[0]+u*(q[0]-p[0]),p[1]+u*(q[1]-p[1])]);}});out=next;}
+  return out;
+}
+function hullOf(pts){const s=[...pts].sort((a,b)=>a[0]-b[0]||a[1]-b[1]), half=l=>{const h=[];for(const p of l){while(h.length>1&&(h[h.length-1][0]-h[h.length-2][0])*(p[1]-h[h.length-2][1])-(h[h.length-1][1]-h[h.length-2][1])*(p[0]-h[h.length-2][0])<=0)h.pop();h.push(p);}h.pop();return h;};return [...half(s),...half(s.reverse())];}
+function topFace(pts,m,h){
+  const o=new THREE.Vector3().setFromMatrixPosition(m.pose), k=(o.z-beltZ()-h)/(o.z-beltZ()), S=hullOf(pts);
+  const big=S.map(p=>[o.x+(p[0]-o.x)/k,o.y+(p[1]-o.y)/k]), T=clip(S,big);
+  return T.length>4?T:S;
+}
+function classify(pts){                               // the old hand-written rule: how round is the outline?
+  const poly=cv.matFromArray(pts.length,1,cv.CV_32SC2,pts.flatMap(p=>[Math.round(p[0]*1e5),Math.round(p[1]*1e5)]));
+  const hull=new cv.Mat();cv.convexHull(poly,hull,false,true);
+  const A=Math.abs(cv.contourArea(hull)), L=cv.arcLength(hull,true), circ=4*PI*A/(L*L), M=cv.moments(hull), c=[M.m10/M.m00/1e5,M.m01/M.m00/1e5];
+  poly.delete();hull.delete();
+  return {shape:circ>.93?'circle':circ>.775?'square':'triangle',c};
+}
+const cellH=(view,x,y)=>{const i=Math.floor((x-GX)/CELL), j=Math.floor((y-GY)/CELL);return i<0||j<0||i>=GW||j>=GH?0:view.h[j*GW+i];};
+function around(view,x,y,r){const hs=[],c=[0,0,0];
+  for(let dx=-r;dx<=r;dx+=CELL)for(let dy=-r;dy<=r;dy+=CELL){if(dx*dx+dy*dy>r*r)continue;const i=Math.floor((x+dx-GX)/CELL), j=Math.floor((y+dy-GY)/CELL);if(i<0||j<0||i>=GW||j>=GH)continue;
+    hs.push(view.h[j*GW+i]);for(let k=0;k<3;k++)c[k]+=view.rgb[3*(j*GW+i)+k];}
+  hs.sort((a,b)=>a-b);const [R,G,B]=c;return {h:hs[hs.length>>1]||0,color:R>G&&R>B?'red':B>G?'blue':'green'};
+}
+const HALFW={circle:.022,square:.0184,triangle:.0223};
+function grasps(view,d){                              // where can the two fingers go down without hitting anything?
+  if(Math.max(...[[0,0],[.008,0],[-.008,0],[0,.008],[0,-.008]].map(([a,b])=>cellH(view,d.x+a,d.y+b)))>d.h+.006)return [];   // something lies on it
+  const tip=Math.max(.002,d.h-.011), half=HALFW[d.shape];
+  const axes=d.shape==='circle'?Array.from({length:12},(_,k)=>k*PI/6):d.shape==='square'?[0,1].map(k=>d.angle+PI/4+k*PI/2):[0,1,2].map(k=>d.angle+k*2*PI/3);
+  return axes.filter(a=>{const c=Math.cos(a), s=Math.sin(a), off=d.shape==='triangle'?.0074:0;
+    return [-1,1].every(side=>{const r=off+side*(half+.0075);for(const w of [-.005,0,.005])for(const e of [-.0015,.0015]){
+      if(cellH(view,d.x+(r+e)*c-w*s,d.y+(r+e)*s+w*c)>tip+.001)return false;}return true;});});
+}
+const stat_={network:{real:0,found:0,right:0,err:0},rules:{real:0,found:0,right:0,err:0}};
+function resetCompare(){for(const k in stat_)Object.assign(stat_[k],{real:0,found:0,right:0,err:0});wristStat.n=wristStat.before=wristStat.after=0;}
+const wristStat={n:0,before:0,after:0};
+function score(list,truth,s){                         // statistics against the simulation's true pieces
+  for(const p of truth){s.real++;const d=list.map(d=>[d,Math.hypot(d.x-p.x,d.y-p.y)]).sort((a,b)=>a[1]-b[1])[0];
+    if(d&&d[1]<.018){s.found++;s.err+=1000*d[1];if(d[0].shape===p.shape)s.right++;}}
+}
+function rules(m,view){
+  const out=[];
+  for(const b of blobs(150)){
+    if(b.edge)continue;const rough=rayToPlane(b.u,b.v,beltZ()+.02,m), h=clamp(around(view,rough[0],rough[1],.008).h,.008,.07);
+    const k=classify(topFace(b.pts.map(p=>rayToPlane(p[0],p[1],beltZ()+h,m)),m,h));out.push({x:k.c[0],y:k.c[1],shape:k.shape});
+  }
+  return out;
+}
+function capture(){
+  picture(over,work2d,CW,CH,true,true);
+  leftPix=work2d.getImageData(0,0,CW,CH);takeDepth();
+  const m=model_(), view=topView(m);lastView=view;
+  const zone=p=>p.x>-.6&&p.x<-.2&&Math.abs(p.y)<.075;
+  const net=netReady?detectNet(view).filter(zone):[], old=rules(m,view).filter(zone);
+  const truth=pieces.filter(p=>p.state==='belt').map(p=>{const o=pos(p);return {x:o[0],y:o[1],z:o[2],shape:p.shape};}).filter(zone)
+    .filter(p=>!pieces.some(q=>q.state==='belt'&&pos(q)[2]>p.z+.008&&Math.hypot(pos(q)[0]-p.x,pos(q)[1]-p.y)<.03));   // covered pieces do not count
+  score(net,truth,stat_.network);score(old,truth,stat_.rules);
+  const found=[];
+  for(const d of (detector==='network'?net:old)){
+    const a=around(view,d.x,d.y,.008);if(a.h<.006)continue;
+    let angle=d.angle;
+    if(angle==null){const n=net.find(n=>Math.hypot(n.x-d.x,n.y-d.y)<.018);angle=n?n.angle:0;}
+    const item={x:d.x,y:d.y,shape:d.shape,angle,h:a.h,color:a.color};item.grasps=grasps(view,item);found.push(item);
+  }
+  pending.push({ready:simT+LATENCY,enc:encoder(),found,truth});
+}
+const median=a=>a.sort((p,q)=>p-q)[a.length>>1];
+function deliver(){
+  while(pending.length&&pending[0].ready<=simT){
+    const {enc,found,truth}=pending.shift();seen=found;
+    for(const s of found){
+      let t=tracks.find(t=>Math.hypot(t.x+(enc-t.enc)-s.x,t.y-s.y)<.025);
+      if(!t){t={x:s.x,y:s.y,enc,votes:{},cv:{},hs:[],n:0,done:false};tracks.push(t);}
+      const moved=t.x+(enc-t.enc), w=1/Math.min(5,t.n+1);t.x=moved+(s.x-moved)*w;t.y+=(s.y-t.y)*w;t.enc=enc;t.angle=s.angle;t.n++;t.grasps=s.grasps;t.seenAt=simT;
+      t.hs.push(s.h);if(t.hs.length>15)t.hs.shift();t.h=median(t.hs.slice());
+      for(const [box,key,val] of [[t.votes,'shape',s.shape],[t.cv,'color',s.color]]){box[val]=(box[val]||0)+1;t[key]=Object.keys(box).reduce((a,b)=>box[a]>=box[b]?a:b);}
+      const near=truth.map(o=>Math.hypot(o.x-s.x,o.y-s.y)).sort((a,b)=>a-b)[0];if(near<.04){errSum+=1000*near;errN++;}
+    }
+  }
+  tracks=tracks.filter(t=>predict(t,0)[0]<.22);
+}
+const predict=(t,ahead)=>[t.x+(encoder()-t.enc)+encV*ahead,t.y];
+function readEncoder(){if(simT-encT>=.1){const e=encoder(), v=(e-encLast)/(simT-encT);encV+=.5*(v-encV);encLast=e;encT=simT;}}
+// ================= grasp with two fingers, correct with the wrist camera, place in the tray =================
+let job=null, last=[...HOME], wristCmd=0, wristOn=true, wristSeen=0;
+const ease=u=>u*u*(3-2*u);
+const move=(to,T,w)=>{let a=null,w0=0;return {T,t:0,target:u=>{a=a||[...last];const b=typeof to==='function'?to():to;return a.map((v,i)=>v+(b[i]-v)*ease(u));},wrist:w==null?null:u=>{if(u<=0)w0=wristCmd;return w0+wrap(w-w0)*ease(u);}};};
+const stay=(to,T,end,begin)=>({T,t:0,target:()=>{begin?.();begin=null;return typeof to==='function'?to():to;},end});
+const wristCtx=camera2d(CW,CH).getContext('2d',{willReadFrequently:true});
+function aimWristCam(p,a){                            // mounted beside the gripper, looking straight down
+  const c=Math.cos(a), s=Math.sin(a);wristCam.position.set(p[0]+.048*s,p[1]-.048*c,p[2]-.02);wristCam.up.set(-s,c,0);
+  wristCam.lookAt(wristCam.position.x,wristCam.position.y,wristCam.position.z-1);wristCam.updateMatrixWorld();
+}
+function wristCorrect(t){                             // look once more just before grasping and fix the target
+  drawRobot();drawPieces();                            // the picture must show the pieces where they are now
+  const real_=platform(), off=[real_[0]-last[0],real_[1]-last[1]];          // tracking error of the robot, for the statistics
+  aimWristCam(platform(),wristAngle());picture(wristCam,wristCtx,CW,CH,false);
+  aimWristCam(last,wristCmd);                          // the robot only knows where it commanded itself to be
+  const fy=CH/2/Math.tan(wristCam.fov*PI/360), m={fx:fy,fy,cx:CW/2,cy:CH/2,k1:0,pose:poseOf(wristCam)};
+  const top=beltZ()+t.h, guess_=predict(t,0), want=project([...guess_,top],m,m.pose.clone().invert());
+  const keep=work2d.getImageData(0,0,CW,CH);work2d.putImageData(wristCtx.getImageData(0,0,CW,CH),0,0);
+  const found=blobs(400);work2d.putImageData(keep,0,0);
+  const col=b=>{const d=wristCtx.getImageData(Math.round(b.u),Math.round(b.v),1,1).data;return d[0]>d[1]&&d[0]>d[2]?'red':d[2]>d[1]?'blue':'green';};
+  const b=found.filter(b=>!b.edge&&col(b)===t.color).sort((a,c)=>Math.hypot(a.u-want[0],a.v-want[1])-Math.hypot(c.u-want[0],c.v-want[1]))[0];
+  if(!b||Math.hypot(b.u-want[0],b.v-want[1])>90)return;
+  const c=classify(topFace(b.pts.map(p=>rayToPlane(p[0],p[1],top,m)),m,t.h)).c, dx=c[0]-guess_[0], dy=c[1]-guess_[1];
+  if(Math.hypot(dx,dy)>.014)return;                    // two touching pieces merge into one outline: ignore
+  const real=pieces.filter(p=>p.state==='belt').map(pos).sort((a,b)=>Math.hypot(a[0]-guess_[0],a[1]-guess_[1])-Math.hypot(b[0]-guess_[0],b[1]-guess_[1]))[0];
+  if(real){wristStat.n++;wristStat.before+=1000*Math.hypot(guess_[0]+off[0]-real[0],guess_[1]+off[1]-real[1]);wristStat.after+=1000*Math.hypot(guess_[0]+off[0]+(wristOn?dx:0)-real[0],guess_[1]+off[1]+(wristOn?dy:0)-real[1]);}
+  wristSeen++;if(wristOn){t.x+=dx;t.y+=dy;}
+}
+function startJob(t,axis){
+  const item=t.item, h=clamp(t.h,.008,.065), bin=SLOTXY[slot%SLOTXY.length], level=Math.floor(slot/SLOTXY.length)*.02;slot++;item.claim++;
+  const top=beltZ()+h, tip=beltZ()+Math.max(.002,h-.011), grip=tip-(top-Math.min(h,.03)), half=HALFW[t.shape], off=t.shape==='triangle'?.0074:0;
+  const at=z=>()=>{const p=predict(t,0);return [p[0]+off*Math.cos(axis),p[1]+off*Math.sin(axis),z];};
+  const rel=.006+Math.max(0,grip)+.004+level, fail=()=>{count.failed++;item.claim--;slot--;job.list.splice(1);job.list.push(move(()=>[last[0],last[1],.14+TOOL],.2),move(HOME,.35));setJaw(.028);};
+  job={t,item,list:[
+    stay(at(top+.05+TOOL),0,null,()=>setJaw(half+.0065)),
+    move(at(top+.05+TOOL),.5,axis),
+    stay(at(top+.05+TOOL),.12,()=>wristCorrect(t)),
+    move(at(tip+TOOL),.25),
+    stay(at(tip+TOOL),.22,null,()=>setJaw(half-.006)),
+    move(()=>{const p=at(0)();return [p[0],p[1],top+.075+TOOL];},.22),
+    stay(()=>[...last],.05,()=>{
+      const c=tool(), p=pieces.filter(p=>p.state==='belt'&&pos(p)[2]>c[2]-.01&&Math.hypot(pos(p)[0]-c[0],pos(p)[1]-c[1])<.03)[0];
+      if(!p||jaw()<half-.0055)return fail();
+      p.state='held';p.item=item;held={p};count.picked++;}),
+    move([bin[0],bin[1],.135+TOOL],.55,0),
+    move([bin[0],bin[1],rel+TOOL],.3),
+    stay([bin[0],bin[1],rel+TOOL],.2,()=>{if(held&&held.p.item===item){item.claim--;item.done++;}else{item.claim--;slot--;}},()=>{if(held)held.releasing=true;setJaw(half+.005);}),
+    move([bin[0],bin[1],.135+TOOL],.2),
+    move(HOME,.35),
+  ]};
+}
+function control(dt){
+  if(!job&&running&&Math.abs(encV)>.01){
+    const want=t=>order.find(o=>o.color===t.color&&o.shape===t.shape&&o.done+o.claim<o.n);
+    const open=tracks.filter(t=>!t.done&&t.n>=4&&want(t)&&t.grasps?.length).map(t=>[t,predict(t,.9)[0]]).filter(([t,x])=>x>-.13&&x<.12)
+      .sort((a,b)=>b[0].h-a[0].h||b[1]-a[1]);                  // highest piece first, then the one furthest along
+    if(open.length&&orderDoneAt===null){const t=open[0][0], axis=t.grasps.slice().sort((a,b)=>Math.abs(wrap(a-wristCmd,PI))-Math.abs(wrap(b-wristCmd,PI)))[0];
+      t.done=true;t.item=want(t);startJob(t,wristCmd+wrap(axis-wristCmd,PI));}
+  }
+  if(!job){command(HOME,wristCmd,[0,0,0]);last=[...HOME];return;}
+  const ph=job.list[0];ph.t+=dt;
+  const u=ph.T?Math.min(1,ph.t/ph.T):1, p=ph.target(u);
+  if(ph.wrist)wristCmd=ph.wrist(u);
+  const lead=p.map((v,i)=>clamp((v-last[i])/dt,-1.5,1.5));last=p;
+  command(p,wristCmd,lead);
+  if(ph.t>=ph.T){ph.end?.();job.list.shift();if(!job.list.length)job=null;}
+}
+function tick(sec){
+  if(training||(!running&&!calibrating))return;
+  for(let n=Math.round(sec/DT);n>0;n--){
+    if(calibrating){calibControl(DT);}else{control(DT);}
+    beltStep(DT,calibrating?calibBelt:running);
+    movePieces();watchGrip();orderCheck();
+    mj.mj_step(model,data);simT+=DT;readEncoder();
+    if(!calibrating){deliver();if(simT>=detectAt){detectAt=simT+.1;drawRobot();drawPieces();capture();}}
+  }
+}
+// ================= views: 3D and three cameras; tap a thumbnail to swap =================
+const view=(id,name)=>{const d=document.createElement('div');d.className='vw';d.id=id;const t=document.createElement('span');t.className='tag';t.textContent=name;d.append(t);return d;};
+const VIEWS={'3D':$('v3d'),Overhead:view('v-over','Overhead'),Depth:view('v-depth','Depth'),Top:view('v-top','Network view'),Side:view('v-side','Side'),Wrist:view('v-wrist','Wrist')}, SLOT={Overhead:'slot1',Depth:'slot2',Top:'slot3',Side:'slot4',Wrist:'slot5'};
+const ctx={};for(const k of ['Overhead','Depth','Top','Side','Wrist']){const c=camera2d(CW/2,CH/2);VIEWS[k].prepend(c);ctx[k]=c.getContext('2d',{willReadFrequently:true});}
+let main_='3D';
+function setMain(name){
+  main_=name;for(const k in SLOT)$(SLOT[k]).append(VIEWS[k]);
+  if(name==='3D')$('slot0').append(VIEWS['3D']);else{$('slot0').append(VIEWS[name]);$(SLOT[name]).append(VIEWS['3D']);}
+  for(const k in SLOT){const el=$(SLOT[k]);el.setAttribute('role','button');el.tabIndex=0;el.setAttribute('aria-label',`Show ${name===k?'3D':k} as the main view`);}
+}
+for(const k in SLOT){const el=$(SLOT[k]);el.onclick=()=>setMain(main_===k?'3D':k);el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click();}};}
+setMain('3D');
+let camAt=0;
+const topC=camera2d(GW,GH).getContext('2d');
+function paintTop(){                                  // heights seen from above, with what the detector found
+  if(!lastView)return;const im=topC.createImageData(GW,GH);
+  for(let j=0;j<GH;j++)for(let i=0;i<GW;i++){const v=clamp(lastView.h[(GH-1-j)*GW+i]/.04,0,1)*255;im.data.set([v,v,v,255],4*(j*GW+i));}
+  topC.putImageData(im,0,0);const g=ctx.Top, k=CW/2/GW, y0=(CH/2-GH*k)/2;g.fillStyle='#000';g.fillRect(0,0,CW/2,CH/2);g.imageSmoothingEnabled=false;g.drawImage(topC.canvas,0,y0,CW/2,GH*k);
+  g.lineWidth=2;g.font='bold 11px system-ui';
+  for(const s of seen){const x=(s.x-GX)/CELL*k, y=y0+(GH-(s.y-GY)/CELL)*k;g.strokeStyle=g.fillStyle=s.grasps.length?'#4cff7a':'#ff5a4c';
+    g.beginPath();g.arc(x,y,.024/CELL*k,0,2*PI);g.stroke();g.fillText(s.shape,x-18,y-.026/CELL*k);}
+}
+function paintDepth(){
+  if(!depthZ)return;const im=ctx.Depth.createImageData(CW/2,CH/2);
+  for(let i=0;i<depthZ.length;i++){const d=depthZ[i], t=d?clamp((.575-d)/.09,0,1):0;
+    im.data.set(d?[255*clamp(1.6*t-.3,0,1),255*clamp(1.4-Math.abs(2.6*t-1.2),0,1),255*clamp(1-1.8*t,0,1),255]:[0,0,0,255],4*i);}
+  ctx.Depth.putImageData(im,0,0);
+}
+function paintCameras(now){
+  if(now-camAt<200)return;camAt=now;
+  drawRobot();drawPieces();
+  picture(over,ctx.Overhead,CW/2,CH/2,true);
+  const g=ctx.Overhead;g.lineWidth=1.5;g.font='bold 11px system-ui';
+  paintDepth();paintTop();
+  picture(side,ctx.Side,CW/2,CH/2);
+  placeWristCam();picture(wristCam,ctx.Wrist,CW/2,CH/2);
+}
+
+// ================= 3D view =================
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(2,devicePixelRatio));renderer.shadowMap.enabled=true;
+$('v3d').prepend(renderer.domElement);
+const eye=new THREE.PerspectiveCamera(42,1,.02,10);eye.up.set(0,0,1);
+let yaw=-1.95, pitch=.48, dist=1.5;const look=new THREE.Vector3(-.04,0,.22);
+const placeEye=()=>{eye.position.set(look.x+dist*Math.cos(pitch)*Math.cos(yaw),look.y+dist*Math.cos(pitch)*Math.sin(yaw),look.z+dist*Math.sin(pitch));eye.lookAt(look);};
+function resize(){const w=$('v3d').clientWidth,h=$('v3d').clientHeight;if(w&&h){renderer.setSize(w,h,false);eye.aspect=w/h;eye.fov=w<h?52:38;eye.updateProjectionMatrix();}}
+new ResizeObserver(resize).observe($('v3d'));resize();
+const el=renderer.domElement, down=new Map();
+el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);down.set(e.pointerId,[e.clientX,e.clientY]);};
+el.onpointermove=e=>{const old=down.get(e.pointerId);if(!old)return;const now=[e.clientX,e.clientY];
+  if(down.size===1){yaw-=(now[0]-old[0])*.008;pitch=clamp(pitch+(now[1]-old[1])*.008,.08,1.45);}
+  else{const o=[...down].find(([id])=>id!==e.pointerId)[1], d=a=>Math.hypot(a[0]-o[0],a[1]-o[1]);dist=clamp(dist*d(old)/Math.max(1,d(now)),.7,3);}
+  down.set(e.pointerId,now);};
+el.onpointerup=el.onpointercancel=e=>down.delete(e.pointerId);
+
+// ================= enhanced look: main view AND robot cameras =================
+// The same scene is drawn for the person and for the robot cameras. Only screen aids (labels, path, camera model) use layer 2,
+// which the robot cameras do not see. The look is applied just before each render and undone right after.
+const CAMERA_EXPOSURE=.62;                             // like a real camera: set so that bright surfaces keep their color
+const EXTRA=1, AID=2;eye.layers.enable(EXTRA);eye.layers.enable(AID);for(const c of [over,side,wristCam])c.layers.enable(EXTRA);
+for(const r of [renderer,sensor]){r.toneMapping=THREE.ACESFilmicToneMapping;r.toneMappingExposure=1.05;r.shadowMap.type=THREE.PCFSoftShadowMap;}
+const makeEnv=r=>{                                   // a small studio with light panels, for reflections
+  const s=new THREE.Scene(), panel=(w,h,c,k,p)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(k),side:THREE.DoubleSide}));m.position.set(...p);m.lookAt(0,0,0);s.add(m);};
+  s.add(new THREE.Mesh(new THREE.BoxGeometry(10,10,10),new THREE.MeshBasicMaterial({color:0x2a2f38,side:THREE.BackSide})));
+  panel(4,4,0xffffff,3,[0,0,4.8]);panel(2,4,0xcfe0ff,2,[-4.8,1,1]);panel(2,3,0xffe6c4,1.6,[4,-3,1.5]);panel(6,1,0xffffff,1,[0,4.8,.5]);
+  const g=new THREE.PMREMGenerator(r), t=g.fromScene(s,.04).texture;g.dispose();return t;};
+const envMap=makeEnv(renderer), envSensor=makeEnv(sensor);   // a texture of this kind belongs to one renderer
+const canvasTex=(w,h,draw)=>{const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'),w,h);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=8;return t;};
+const backdrop=canvasTex(4,256,(x,w,h)=>{const g=x.createLinearGradient(0,0,0,h);g.addColorStop(0,'#3b4556');g.addColorStop(.55,'#1d222b');g.addColorStop(1,'#0e1014');x.fillStyle=g;x.fillRect(0,0,w,h);});
+const phys=o=>new THREE.MeshPhysicalMaterial({envMap,envMapIntensity:.9,...o});
+const STEEL=phys({color:0xd4d8de,metalness:1,roughness:.28}), CARBON=phys({color:0x15171b,metalness:.3,roughness:.32,clearcoat:1,clearcoatRoughness:.15}),
+  ANOD=phys({color:0x3f8cf0,metalness:.65,roughness:.28,envMapIntensity:1.4}), DARK=phys({color:0x4a515e,metalness:.7,roughness:.4,envMapIntensity:1.3}), BRASS=phys({color:0xf0b840,metalness:.9,roughness:.3}),
+  RUBBER=phys({color:0x121316,metalness:0,roughness:.85,envMapIntensity:.3}), FRAME=phys({color:0x9aa2ae,metalness:.9,roughness:.4});
+// ---- which existing object gets which material
+const swaps=[];
+const swap=(o,m)=>swaps.push([o,o.material,m]);
+upper.forEach(o=>swap(o,STEEL));lower.flat().forEach(o=>swap(o,CARBON));motors.forEach(o=>swap(o,ANOD));swap(plat,ANOD);
+head.children.forEach((o,i)=>swap(o,[DARK,RUBBER,BRASS][i]||DARK));
+const special=new Set(swaps.map(s=>s[0]));
+for(const o of scene.children){
+  if(!o.isMesh||special.has(o)||!o.material.isMeshStandardMaterial)continue;
+  const c=o.material.color.getHex();
+  swap(o,c===0x777d88?FRAME:c===0x2f333b?DARK:c===0x3b3e44?RUBBER:
+    phys({color:c,roughness:pieces.some(p=>p.mesh===o)?.75:.55,metalness:c===0x8a8f98?.6:0,envMapIntensity:pieces.some(p=>p.mesh===o)?.2:.55}));
+}
+// ---- decoration (layer 1 only)
+const deco=(geo,m,p=[0,0,0],parent=scene,shadow=true)=>{const o=new THREE.Mesh(geo,m);o.position.set(...p);o.layers.set(EXTRA);o.castShadow=shadow;o.receiveShadow=true;parent.add(o);return o;};
+const group=(p=[0,0,0],parent=scene)=>{const g=new THREE.Group();g.position.set(...p);parent.add(g);return g;};
+const cyl=(r,h,m,p,parent,seg=28)=>deco(new THREE.CylinderGeometry(r,r,h,seg).rotateX(PI/2),m,p,parent);   // axis = z
+// box with rounded edges (w: x, d: y, h: z)
+function rbox(w,d,h,r,m,p,parent=scene,shadow=true){
+  const sh=new THREE.Shape(), x=w/2-r, y=d/2-r;
+  sh.absarc(x,y,r,0,PI/2);sh.absarc(-x,y,r,PI/2,PI);sh.absarc(-x,-y,r,PI,1.5*PI);sh.absarc(x,-y,r,1.5*PI,2*PI);
+  const b=Math.min(r,h/4), g=new THREE.ExtrudeGeometry(sh,{depth:h-2*b,bevelEnabled:true,bevelThickness:b,bevelSize:b,bevelOffset:-b,bevelSegments:2,curveSegments:5});
+  g.translate(0,0,-(h-2*b)/2);return deco(g,m,p,parent,shadow);
+}
+const tube=(pts,r,m,parent=scene)=>deco(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(v=>new THREE.Vector3(...v))),48,r,10),m,[0,0,0],parent);
+const ALU=phys({color:0xc2c8d0,metalness:.95,roughness:.38}), WHITE=phys({color:0xeef0f3,metalness:.1,roughness:.3,clearcoat:.8}),
+  ORANGE=phys({color:0xff7a1a,metalness:.2,roughness:.35,clearcoat:1,clearcoatRoughness:.2}), GRAPHITE=phys({color:0x30353e,metalness:.6,roughness:.4}),
+  BLUEPL=phys({color:0x1f5fb8,metalness:0,roughness:.35,clearcoat:.6}), YELLOW=phys({color:0xf2b21a,roughness:.45}), PAINT=phys({color:0x39404c,metalness:.4,roughness:.55});
+const lit=(c,k=1.8)=>phys({color:0x111111,emissive:c,emissiveIntensity:k});
+// originals that the main view replaces (the robot cameras still see them)
+const hidden=scene.children.filter(o=>o.isMesh&&!o.layers.isEnabled(EXTRA)&&o.material.isMeshStandardMaterial&&[0xb9bcc2,0x777d88,0x2f333b,0x3b3e44,0x555a62].includes(o.material.color.getHex()));
+hidden.push(...motors);
+for(const sw of swaps){const c=sw[1].color.getHex();if(c===0x8a8f98)sw[2]=BLUEPL;else if(c===0xe8e8e8)sw[2]=WHITE;}
+upper.forEach(o=>swaps.find(w=>w[0]===o)[2]=WHITE);swaps.find(w=>w[0]===plat)[2]=ORANGE;
+// ---- soft contact shadows
+const blob=canvasTex(128,128,x=>{const g=x.createRadialGradient(64,64,4,64,64,62);g.addColorStop(0,'rgba(0,0,0,.6)');g.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=g;x.fillRect(0,0,128,128);});
+const contact=(x,y,w,h)=>{const o=deco(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({map:blob,transparent:true,depthWrite:false}),[x,y,.0016],scene,false);o.receiveShadow=false;return o;};
+// ---- floor, walls, safety line
+const floorTex=canvasTex(1024,1024,(x,w)=>{x.fillStyle='#6f757f';x.fillRect(0,0,w,w);
+  for(let i=0;i<260;i++){const r=20+Math.random()*120,v=90+Math.random()*60,g=x.createRadialGradient(0,0,0,0,0,r);g.addColorStop(0,`rgba(${v},${v+4},${v+10},.12)`);g.addColorStop(1,'rgba(0,0,0,0)');
+    x.save();x.translate(Math.random()*w,Math.random()*w);x.fillStyle=g;x.fillRect(-r,-r,2*r,2*r);x.restore();}
+  for(let i=0;i<30000;i++){const v=80+Math.random()*100;x.fillStyle=`rgba(${v},${v},${v+6},.22)`;x.fillRect(Math.random()*w,Math.random()*w,2,2);}
+  x.strokeStyle='rgba(40,44,52,.55)';x.lineWidth=5;x.strokeRect(0,0,w,w);});
+floorTex.wrapS=floorTex.wrapT=THREE.RepeatWrapping;floorTex.repeat.set(5,5);
+deco(new THREE.PlaneGeometry(6,6),phys({map:floorTex,roughness:.38,metalness:.1,envMapIntensity:.55}),[0,0,0],scene,false);
+const stripeTex=canvasTex(128,32,(x,w,h)=>{x.fillStyle='#f2b21a';x.fillRect(0,0,w,h);x.fillStyle='#1b1d22';for(let i=-32;i<w;i+=32){x.beginPath();x.moveTo(i,h);x.lineTo(i+16,h);x.lineTo(i+48,0);x.lineTo(i+32,0);x.fill();}});
+function zone(x0,x1,y0,y1,t=.028){for(const [w,h,px,py,rz] of [[x1-x0,t,(x0+x1)/2,y0,0],[x1-x0,t,(x0+x1)/2,y1,0],[y1-y0,t,x0,(y0+y1)/2,PI/2],[y1-y0,t,x1,(y0+y1)/2,PI/2]]){
+  const m=stripeTex.clone();m.wrapS=THREE.RepeatWrapping;m.repeat.set(w/.11,1);m.needsUpdate=true;
+  deco(new THREE.PlaneGeometry(w,h),phys({map:m,roughness:.5}),[px,py,.0012],scene,false).rotation.z=rz;}}
+zone(-.86,.62,-.56,.56);
+const wallTex=canvasTex(1024,512,(x,w,h)=>{x.fillStyle='#2a313d';x.fillRect(0,0,w,h);
+  for(let i=0;i<8;i++){x.fillStyle=i%2?'#2d3541':'#29303b';x.fillRect(i*128,0,126,h);}
+  for(let i=0;i<4;i++){const g=x.createLinearGradient(0,40,0,200);g.addColorStop(0,'#bfe0ff');g.addColorStop(1,'#5d87b8');x.fillStyle=g;x.fillRect(60+i*250,50,190,130);
+    x.fillStyle='#2a313d';x.fillRect(152+i*250,50,6,130);x.fillRect(60+i*250,112,190,6);}
+  x.fillStyle='#f2b21a';x.fillRect(0,h-60,w,10);});
+for(const [p,rz] of [[[0,2.4,.9],0],[[0,-2.4,.9],PI],[[2.4,0,.9],-PI/2],[[-2.4,0,.9],PI/2]]){          // seen only from inside
+  const g=group(p);g.rotation.z=rz;const m=deco(new THREE.PlaneGeometry(4.8,1.8),new THREE.MeshBasicMaterial({map:wallTex,toneMapped:false}),[0,0,0],g,false);m.rotation.x=PI/2;m.receiveShadow=false;}
+// ---- robot frame: aluminum profiles, plates, bolts
+function profile(a,b,size=.028){
+  const A=new THREE.Vector3(...a), d=new THREE.Vector3(...b).sub(A), g=group(A.clone().addScaledVector(d,.5).toArray());
+  g.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),d.clone().normalize());const len=d.length();
+  rbox(size,size,len,.003,ALU,[0,0,0],g);
+  for(const [x,y,w,h] of [[size/2,0,.001,size*.28],[-size/2,0,.001,size*.28],[0,size/2,size*.28,.001],[0,-size/2,size*.28,.001]])deco(new THREE.BoxGeometry(w,h,len*.985),GRAPHITE,[x,y,0],g,false);
+}
+const posts=ARMS.map(a=>[a.u[0]*.36,a.u[1]*.36]);
+posts.forEach(([x,y],i)=>{const a=ARMS[i];
+  profile([x,y,.012],[x,y,HB+.05]);profile([a.u[0]*SB,a.u[1]*SB,HB+.03],[x,y,HB+.03],.024);
+  const foot=group([x,y,0]);rbox(.085,.085,.012,.012,GRAPHITE,[0,0,.006],foot);
+  for(const [dx,dy] of [[-.028,-.028],[.028,-.028],[-.028,.028],[.028,.028]])cyl(.006,.008,STEEL,[dx,dy,.015],foot,6);
+  rbox(.04,.04,.012,.004,ORANGE,[x,y,HB+.056]);contact(x,y,.19,.19);
+  profile([x,y,HB+.038],[posts[(i+1)%3][0],posts[(i+1)%3][1],HB+.038],.018);
+});
+const hex=(r,h,m,z)=>{const sh=new THREE.Shape();for(let i=0;i<6;i++){const a=PI/3*i+PI/6,p=[r*Math.cos(a),r*Math.sin(a)];i?sh.lineTo(...p):sh.moveTo(...p);}
+  const g=new THREE.ExtrudeGeometry(sh,{depth:h,bevelEnabled:true,bevelThickness:.006,bevelSize:.006,bevelSegments:3});g.translate(0,0,-h/2);return deco(g,m,[0,0,z]);};
+hex(SB+.03,.028,GRAPHITE,HB+.032);hex(SB*.62,.014,ORANGE,HB+.058);
+for(let i=0;i<6;i++)cyl(.006,.007,STEEL,[(SB+.012)*Math.cos(PI/3*i),(SB+.012)*Math.sin(PI/3*i),HB+.055],scene,6);
+const lamp=deco(new THREE.SphereGeometry(.015,20,14),lit(0x2bff6a),[0,0,HB+.082]);cyl(.018,.01,STEEL,[0,0,HB+.07]);
+// ---- motors with cooling fins, output flanges and cables
+const flanges=motors.map((m,i)=>{const g=group(ARMS[i].S);g.quaternion.copy(m.quaternion);      // local y = motor axis
+  const ycyl=(r,h,mt,y,parent=g,seg=32)=>deco(new THREE.CylinderGeometry(r,r,h,seg),mt,[0,y,0],parent);
+  ycyl(.03,.062,ANOD,0);for(let k=-3;k<=3;k++)ycyl(.0335,.0032,DARK,k*.0078);
+  for(const s of [-1,1]){ycyl(.026,.01,STEEL,s*.036);ycyl(.013,.006,DARK,s*.044);}
+  const f=group([0,0,0],g);for(const s of [-1,1])for(let k=0;k<6;k++)deco(new THREE.CylinderGeometry(.0028,.0028,.004,8),DARK,[.019*Math.cos(PI/3*k),s*.043,.019*Math.sin(PI/3*k)],f);
+  const u=ARMS[i].u, S=ARMS[i].S;
+  tube([[u[0]*.02,u[1]*.02,HB+.066],[u[0]*.07,u[1]*.07,HB+.115],[S[0]*1.12,S[1]*1.12,HB+.09],[S[0],S[1],S[2]+.032]],.0042,RUBBER);
+  return f;});
+const collars=ARMS.map(()=>[0,1].map(()=>deco(new THREE.CylinderGeometry(1,1,1,20),GRAPHITE)));
+const ball=()=>deco(new THREE.SphereGeometry(.0095,18,14),STEEL);
+const joints=ARMS.map(()=>[ball(),ball(),ball(),ball()]), knuckle=ARMS.map(()=>deco(new THREE.CylinderGeometry(.009,.009,1,18),GRAPHITE));
+const platRing=deco(new THREE.TorusGeometry(RP,.0035,10,48),STEEL), bellows=group();
+[.0135,.0118,.0135,.0118].forEach((r,i)=>deco(new THREE.TorusGeometry(r,.0024,10,30),RUBBER,[0,0,-TOOL+.004+.0042*i],bellows));
+cyl(.017,.012,STEEL,[0,0,-.014],bellows);
+// ---- conveyor: moving rubber belt, side frames, rollers, legs, drive motor
+const L=BELT.to-BELT.from, cx=(BELT.to+BELT.from)/2, H=BELT.top, W=2*BELT.half;
+const beltTex=canvasTex(128,256,(x,w,h)=>{x.fillStyle='#2a2d33';x.fillRect(0,0,w,h);for(let i=0;i<2500;i++){const v=30+Math.random()*30;x.fillStyle=`rgb(${v},${v+2},${v+6})`;x.fillRect(Math.random()*w,Math.random()*h,2,2);}
+  x.fillStyle='#454a53';x.fillRect(0,0,9,h);});
+beltTex.wrapS=THREE.RepeatWrapping;beltTex.repeat.set(L/.06,1);
+deco(new THREE.PlaneGeometry(L,W),phys({map:beltTex,roughness:.8,envMapIntensity:.25}),[cx,0,H+.0005],scene,false);
+deco(new THREE.BoxGeometry(L,W,H*.55),RUBBER,[cx,0,H*.7]);
+for(const s of [-1,1]){const y=s*(BELT.half+.012);rbox(L+.01,.018,H*.9,.004,ALU,[cx,y,H*.56]);
+  deco(new THREE.BoxGeometry(L,.002,H*.16),ORANGE,[cx,y+s*.0095,H*.7],scene,false);
+  for(let x=BELT.from+.06;x<BELT.to;x+=.14){const b=cyl(.0045,.004,STEEL,[x,y+s*.01,H*.34],scene,6);b.rotation.x=PI/2;}
+  for(let x=BELT.from+.1;x<BELT.to;x+=.34){rbox(.03,.026,H*.2,.004,GRAPHITE,[x,y+s*.004,H*.1]);contact(x,y,.09,.09);}}
+const rollers=[BELT.from,BELT.to].map(x=>{const g=group([x,0,H*.52]);deco(new THREE.CylinderGeometry(H*.5,H*.5,W,32),STEEL,[0,0,0],g);
+  for(const s of [-1,1]){deco(new THREE.CylinderGeometry(H*.26,H*.26,.05,20),GRAPHITE,[0,s*(W/2+.012),0],g);deco(new THREE.BoxGeometry(H*.42,.004,H*.08),ORANGE,[0,s*(W/2+.039),0],g);}
+  return g;});
+rbox(.07,.07,H*1.2,.008,ANOD,[BELT.to,-BELT.half-.075,H*.6]);contact(BELT.to,-BELT.half-.075,.16,.16);
+// photo-eye sensor gate at the camera position
+{const x=over.position.x+.13;for(const s of [-1,1]){rbox(.022,.018,.05,.004,GRAPHITE,[x,s*(BELT.half+.03),H+.022]);cyl(.004,.002,lit(0xff3b30,2.5),[x,s*(BELT.half+.02),H+.03],scene,12).rotation.x=PI/2;}}
+// ---- bins: rims and contact shadows
+for(const k of SHAPES){const [x,y]=BINS[k];contact(x,y,.2,.2);
+  for(const [dx,dy,w,h] of [[0,.057,.125,.009],[0,-.057,.125,.009],[.057,0,.009,.105],[-.057,0,.009,.105]])rbox(w,h,.006,.002,YELLOW,[x+dx,y+dy,.032]);}
+// ---- control cabinet with a live screen, and a stack light
+const panel=group([.5,.44,0]);panel.rotation.z=-.55;contact(.5,.44,.45,.35);
+rbox(.2,.13,.3,.012,PAINT,[0,0,.15],panel);rbox(.17,.02,.11,.006,GRAPHITE,[0,-.068,.225],panel);
+const screenCanvas=document.createElement('canvas');screenCanvas.width=512;screenCanvas.height=320;const screenTex=new THREE.CanvasTexture(screenCanvas);screenTex.colorSpace=THREE.SRGBColorSpace;
+{const m=deco(new THREE.PlaneGeometry(.155,.097),new THREE.MeshBasicMaterial({map:screenTex,toneMapped:false}),[0,-.0793,.225],panel,false);m.rotation.x=PI/2;m.receiveShadow=false;}
+[[-.055,0x2bff6a],[-.02,0xffb020],[.015,0xff3b30]].forEach(([x,c])=>{const b=cyl(.011,.012,lit(c,.9),[x,-.07,.12],panel);b.rotation.x=PI/2;});
+{const b=cyl(.022,.018,phys({color:0xd61f1f,roughness:.3,clearcoat:1}),[.06,-.074,.12],panel);b.rotation.x=PI/2;}
+for(let k=0;k<5;k++)deco(new THREE.BoxGeometry(.12,.002,.005),DARK,[0,-.066,.03+.012*k],panel,false);
+cyl(.007,.09,STEEL,[.06,.02,.345],panel);
+const stack=[0x2bff6a,0xffb020,0xff3b30].map((c,i)=>cyl(.019,.032,lit(c,.15),[.06,.02,.406+.034*i],panel));
+tube([[.43,.42,.02],[.34,.34,.006],[.2,.3,.006],[posts[0][0],posts[0][1],.02]],.006,RUBBER);
+// workbench with spare parts
+const bench=group([-.62,.66,0]);bench.rotation.z=.35;contact(-.62,.66,.6,.4);
+rbox(.36,.2,.022,.006,phys({color:0x9a6b3f,roughness:.55}),[0,0,.19],bench);
+for(const [x,y] of [[-.16,-.085],[.16,-.085],[-.16,.085],[.16,.085]])rbox(.022,.022,.18,.004,GRAPHITE,[x,y,.09],bench);
+[[-.1,0x2f9e44],[-.02,0xd33a2c],[.07,0x2f6fd0]].forEach(([x,c])=>rbox(.055,.055,.05,.008,phys({color:c,roughness:.35,clearcoat:.6}),[x,.02,.228],bench));
+// ---- overhead camera model with its field of view
+const cam=new THREE.Group();cam.userData.aid=true;cam.position.copy(over.position);cam.quaternion.copy(over.quaternion);scene.add(cam);
+deco(new THREE.BoxGeometry(.06,.042,.038),DARK,[0,0,.022],cam,false);deco(new THREE.CylinderGeometry(.013,.015,.018,24).rotateX(PI/2),RUBBER,[0,0,-.004],cam,false);
+{const d=over.position.z-BELT.top, hh=d*Math.tan(over.fov*PI/360), hw=hh*over.aspect, pts=[];
+  const c=[[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([x,y])=>new THREE.Vector3(x,y,-d));
+  c.forEach((v,i)=>pts.push(new THREE.Vector3(),v,v,c[(i+1)%4]));
+  const l=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0x59c8ff,transparent:true,opacity:.28}));cam.add(l);}
+cam.traverse(o=>o.layers.set(AID));
+// ---- labels
+function label(text,p){
+  const t=canvasTex(512,96,(x,w,h)=>{x.font='600 44px system-ui,sans-serif';const tw=x.measureText(text).width+48;
+    x.fillStyle='rgba(12,15,20,.78)';x.beginPath();x.roundRect((w-tw)/2,14,tw,68,34);x.fill();x.fillStyle='#fff';x.textAlign='center';x.textBaseline='middle';x.fillText(text,w/2,50);});
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:t,depthTest:false,sizeAttenuation:false,toneMapped:false}));s.position.set(...p);s.scale.set(.3,.056,1);s.layers.set(AID);s.renderOrder=10;scene.add(s);
+}
+label('Delta robot',[0,0,HB+.14]);label('Camera',[over.position.x,over.position.y,over.position.z+.09]);
+label('Conveyor',[BELT.from+.22,-BELT.half-.04,.0]);label('Bins',[BINS.triangle[0],BINS.triangle[1]-.09,0]);
+// ---- path of the suction cup
+const TRAIL=70, trailPos=new Float32Array(TRAIL*3), trailCol=new Float32Array(TRAIL*3), trailGeo=new THREE.BufferGeometry();
+trailGeo.setAttribute('position',new THREE.BufferAttribute(trailPos,3));trailGeo.setAttribute('color',new THREE.BufferAttribute(trailCol,3));
+for(let i=0;i<TRAIL;i++){const k=(i/(TRAIL-1))**1.6;trailCol.set([.15*k+.05,.85*k+.1,1*k+.12],3*i);}
+const trail=new THREE.Line(trailGeo,new THREE.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.9,blending:THREE.AdditiveBlending,depthWrite:false}));
+trail.layers.set(AID);trail.frustumCulled=false;scene.add(trail);
+let trailReady=false;
+let screenAt=0, userMoved=false;const startYaw=-1.93, t0=performance.now();yaw=startYaw;pitch=.5;dist=1.55;
+renderer.domElement.addEventListener('pointerdown',()=>userMoved=true);
+function drawScreen(){const x=screenCanvas.getContext('2d');x.fillStyle='#07131f';x.fillRect(0,0,512,320);x.fillStyle='#59c8ff';x.font='700 40px system-ui';x.fillText(running?'SORTING':'PAUSED',24,54);
+  x.font='30px system-ui';[['Pieces fed',count.made],['Picked',count.picked],['Correct bin',count.right],['Missed',count.missed]].forEach(([k,v],i)=>{x.fillStyle='#aebccd';x.fillText(k,24,120+54*i);x.fillStyle='#fff';x.fillText(String(v),400,120+54*i);});
+  screenTex.needsUpdate=true;}
+function poseDeco(){
+  const b=B.plat, q=new THREE.Quaternion(data.xquat[4*b+1],data.xquat[4*b+2],data.xquat[4*b+3],data.xquat[4*b]), P=platform(), v=new THREE.Vector3();
+  ARMS.forEach((a,i)=>{const E=elbow(i,data.qpos[9*i]);
+    [-1,1].forEach((s,k)=>{joints[i][k].position.set(E[0]+a.v[0]*s*ROD_S,E[1]+a.v[1]*s*ROD_S,E[2]);
+      v.set(RP*a.u[0]+a.v[0]*s*ROD_S,RP*a.u[1]+a.v[1]*s*ROD_S,0).applyQuaternion(q);joints[i][2+k].position.set(P[0]+v.x,P[1]+v.y,P[2]+v.z);});
+    between(knuckle[i],joints[i][0].position.toArray(),joints[i][1].position.toArray(),1);knuckle[i].scale.x=knuckle[i].scale.z=1;
+    const at=f=>a.S.map((c,k)=>c+(E[k]-c)*f);
+    between(collars[i][0],at(0),at(.22),.0165);between(collars[i][1],at(.82),at(1),.015);
+    flanges[i].rotation.y=data.qpos[9*i];});
+  platRing.position.set(...P);platRing.quaternion.copy(q);bellows.position.set(...P);
+}
+function animateDeco(){
+  poseDeco();const P=platform();
+  const tip=[P[0],P[1],P[2]-TOOL];
+  if(!trailReady){for(let i=0;i<TRAIL;i++)trailPos.set(tip,3*i);trailReady=true;}
+  else{trailPos.copyWithin(0,3);trailPos.set(tip,3*(TRAIL-1));}
+  trailGeo.attributes.position.needsUpdate=true;
+  beltTex.offset.x=-travel/.06;rollers.forEach(r=>r.rotation.y=travel/(H*.5));
+  lamp.material.emissive.setHex(running?0x2bff6a:0xffa62b);
+  stack[0].material.emissiveIntensity=running?2.2:.15;stack[1].material.emissiveIntensity=running?.15:2.2;
+  const now=performance.now();if(now-screenAt>500){screenAt=now;drawScreen();}
+  if(!userMoved)yaw=startYaw+.16*Math.sin((now-t0)/6000);
+}
+const plainBackground=scene.background;
+const rim=new THREE.DirectionalLight(0x8fbfff,1.4);rim.position.set(-.8,.9,.5);rim.visible=false;scene.add(rim);
+const warm=new THREE.PointLight(0xffc48a,.5,2.5);warm.position.set(.6,-.5,.55);warm.visible=false;scene.add(warm);
+const fog=new THREE.Fog(0x1d222b,2.6,5.2);
+const prettyMaterials=new Set(swaps.map(w=>w[2]));scene.traverse(o=>{if(o.material?.isMeshPhysicalMaterial)prettyMaterials.add(o.material);});
+function dress(env){                                  // returns the function that undoes it
+  const h=hemi.intensity, s=sun.intensity;
+  swaps.forEach(([o,orig,m])=>{if(pieces.some(p=>p.mesh===o))m.color.copy(orig.color);o.material=m;});   // pieces change color when they appear
+  prettyMaterials.forEach(m=>m.envMap=env);
+  hidden.forEach(o=>o.visible=false);rim.visible=warm.visible=true;scene.fog=fog;scene.background=backdrop;hemi.intensity=h*.45/1.6;sun.intensity=2.1;
+  return ()=>{swaps.forEach(([o,m])=>o.material=m);hidden.forEach(o=>o.visible=true);rim.visible=warm.visible=false;scene.fog=null;scene.background=plainBackground;hemi.intensity=h;sun.intensity=s;};
+}
+function renderPretty(){animateDeco();const undo=dress(envMap);renderer.render(scene,eye);undo();}
+function shoot(cam){poseDeco();const undo=dress(envSensor);sensor.toneMappingExposure=CAMERA_EXPOSURE;sensor.render(scene,cam);undo();}   // what the robot cameras see
+
+// ================= controls =================
+let speed=1;
+function stats(){
+  const rows=[['Orders completed',count.orders],['Pieces fed',count.made],['Picked (held after lifting)',count.picked],['Correct in tray',count.right],['Wrong in tray',count.wrong],['Dropped on the way',count.dropped],['Failed grasps',count.failed],['Needed pieces missed',count.missed],
+    ['Position error (mm)',errN?(errSum/errN).toFixed(1):'–']];
+  $('stats').innerHTML=rows.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
+  const a=stat_.network, b=stat_.rules, pc=(x,y)=>y?(100*x/y).toFixed(0)+' %':'–', er=x=>x.found?(x.err/x.found).toFixed(1):'–', w=wristStat;
+  $('compare').innerHTML=`<tr><th>Detector</th><th>Network</th><th>Rules</th></tr>
+    <tr><td>Pieces found</td><td>${pc(a.found,a.real)}</td><td>${pc(b.found,b.real)}</td></tr>
+    <tr><td>Shape correct</td><td>${pc(a.right,a.real)}</td><td>${pc(b.right,b.real)}</td></tr>
+    <tr><td>Position error (mm)</td><td>${er(a)}</td><td>${er(b)}</td></tr>
+    <tr><th>Wrist camera (mm)</th><th>Before</th><th>After</th></tr>
+    <tr><td>Aim error, ${w.n} grasps</td><td>${w.n?(w.before/w.n).toFixed(1):'–'}</td><td>${w.n?(w.after/w.n).toFixed(1):'–'}</td></tr>`;
+  drawOrder();
+}
+function drawOrder(){
+  $('orderlist').innerHTML=order.length?order.map(o=>`<tr><td>${o.n} ${o.color} ${o.shape}${o.n>1?'s':''}</td><td>${Math.max(0,o.done)} / ${o.n}</td></tr>`).join(''):'<tr><td>Order is empty</td></tr>';
+}
+function editOrder(f){
+  demo=false;
+  pieces.filter(p=>p.state==='binned').forEach(park);f();resetOrder();mj.mj_forward(model,data);drawOrder();
+}
+$('add').onclick=()=>editOrder(()=>{const c=$('oc').value,sh=$('os').value,n=+$('on').value, total=order.reduce((a,o)=>a+o.n,0);
+  if(total+n>6)return say('The tray holds 6 pieces','Clear the order first.');const o=order.find(o=>o.color===c&&o.shape===sh);o?o.n+=n:order.push({n,color:c,shape:sh});status();});
+$('clear').onclick=()=>editOrder(()=>{order=[];});
+$('detector').onclick=()=>{detector=detector==='network'?'rules':'network';$('detector').textContent=`Detector: ${detector}`;tracks=tracks.filter(t=>t.done);};
+$('wrist').onclick=()=>{wristOn=!wristOn;$('wrist').textContent=`Wrist correction: ${wristOn?'on':'off'}`;wristStat.n=wristStat.before=wristStat.after=0;};
+const STEPS=4000;
+$('train').onclick=async()=>{
+  if(training||calibrating)return;demo=false;running=false;resetPieces();training=true;buttons();
+  say('Training the detector','It learns from pictures that the page draws itself. Keep this screen open.');
+  await train(STEPS,(i,n,l)=>{$('trainmsg').textContent=`Step ${i} of ${n}, error ${l.toFixed(3)}`;});
+  say('Detector trained','Press Start.');buttons();
+};
+function buttons(){
+  $('run').textContent=running?'Pause':'Start';$('speed').textContent=`Speed ${speed}x`;$('belt').value=Math.round(100*belt);$('beltlabel').textContent=`Belt ${Math.round(100*belt)} cm/s`;
+  for(const id of ['run','speed','belt','cal','scratch','train','add','clear'])$(id).disabled=calibrating||training;
+}
+const status=()=>say(running?'Filling the order':'Paused',calib?'Camera calibrated.':'Camera NOT calibrated: expect missed pieces.');
+$('run').onclick=()=>{running=!running;status();buttons();};
+$('speed').onclick=()=>{speed={1:2,2:.5,.5:1}[speed];buttons();};
+$('belt').oninput=e=>{belt=e.target.value/100;$('beltlabel').textContent=`Belt ${e.target.value} cm/s`;};
+$('cal').onclick=()=>calibrate();
+$('scratch').onclick=()=>{calib=null;running=false;resetPieces();$('caltable').innerHTML='';say('Camera data deleted','Start now to see the errors, or calibrate first.');buttons();};
+$('ctl').onclick=()=>{
+  const open=!document.body.classList.toggle('nc');$('ctl').textContent=open?'Close controls':'Controls';
+  if(demo){demo=false;running=false;status();say('Demo stopped','Press Start to continue.');buttons();}
+  if(open)stats();
+};
+
+// ================= start =================
+let demo=false;
+if(DEMO){calib={...DEMO,pose:new THREE.Matrix4().fromArray(DEMO.pose),right:{...DEMO.right,pose:new THREE.Matrix4().fromArray(DEMO.right.pose)}};demo=true;running=true;}
+if(WEIGHTS)loadWeights(WEIGHTS);else demo=running=false;
+drawRobot();status();buttons();stats();$('ctl').disabled=false;
+let lastFrame, statAt=0;
+function frame(now){
+  const dt=Math.min(.05,(now-(lastFrame??now))/1000);lastFrame=now;
+  tick(dt*speed);moveStripes(travel%1.02);drawRobot();drawPieces();placeEye();renderPretty();paintCameras(now);
+  if(now-statAt>500){statAt=now;stats();}
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.sim={advance:tick,calibrate,count:()=>({...count,err:errN?errSum/errN:null,v:encV}),set:o=>{if('running' in o)running=o.running;if('belt' in o){belt=o.belt;resetPieces();}},
+  reset:()=>{resetPieces();},platform,ik,busy:()=>calibrating,title:()=>$('title').textContent,
+  dump:()=>({...calib,pose:calib.pose.toArray(),right:{...calib.right,pose:calib.right.pose.toArray()}}),
+  order:()=>order,cmp:()=>({stat_,wristStat}),detector:m=>{detector=m;},train:async n=>{training=true;let l=0;await train(n,(i,N,x)=>{l=x;});return l;},weights:saveWeights,load:loadWeights,wrist:v=>{wristOn=v;},tf,uncal:()=>{calib=null;},
+  tool,nq:()=>model.nq,tilt:()=>{const b=B.plat;return Math.acos(Math.min(1,data.xmat[9*b+8]))*180/PI;},render:()=>{drawRobot();drawPieces();},dbg:()=>pieces.filter(p=>p.state!='off').map(p=>[p.shape,p.state,...pos(p).map(v=>+v.toFixed(3))])};
+}
+main().catch(err=>{say('Could not start: '+(err?.message||err));document.body.classList.remove('nc');console.error(err);});
+</script><footer class="by" style="flex:none;text-align:center;font:11px/1.6 system-ui,sans-serif;color:#8a93a0;padding:2px 0">By SpicyTech</footer>
+</body></html>
